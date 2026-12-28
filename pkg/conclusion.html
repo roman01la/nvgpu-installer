@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px; line-height: 1.5; color: #1d1d1f; margin: 12px; }
+  h1 { font-size: 17px; margin-bottom: 8px; }
+  pre { background: #1e1e1e; color: #f5f5f7; padding: 8px 10px; border-radius: 6px; font-size: 12px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Almost Ready — Reboot, Then Fetch Firmware</h1>
+<p>macOS requires a restart to activate the updated Auxiliary Kernel Collection (<code>NVGPUDirect.kext</code>).</p>
+<p>If macOS shows <em>System Software Blocked</em>, open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Allow</strong> before rebooting.</p>
+
+<p><strong>After rebooting</strong>, plug in your RTX 50-series eGPU, open Terminal, and run:</p>
+<pre>sudo nvgpu setup
+nvgpu doctor</pre>
+
+<p>This downloads and extracts the official NVIDIA Blackwell GSP firmware directly from NVIDIA/GitHub (proprietary firmware is not redistributed inside this installer).</p>
+
+<p><strong>Launch apps &amp; games:</strong></p>
+<pre>open "/Applications/NVGPU Monitor.app"
+nvgpu run --steam
+nvgpu run -- ./your_vulkan_app</pre>
+
+<p>To uninstall at any time: <code>sudo nvgpu uninstall</code></p>
+</body>
+</html>

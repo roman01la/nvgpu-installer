@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+
+# 1. Architecture check
+ARCH="$(uname -m)"
+if [ "$ARCH" != "arm64" ]; then
+    echo "NVGPUDirect.kext requires Apple Silicon (arm64); detected $ARCH." >&2
+    exit 1
+fi
+
+# 2. macOS major version pin (KPI 24.0 == macOS 15.x)
+if [ "${NVGPU_ALLOW_UNSUPPORTED_OS:-0}" != "1" ]; then
+    OS_VER="$(sw_vers -productVersion)"
+    MAJOR="${OS_VER%%.*}"
+    if [ "$MAJOR" != "15" ]; then
+        echo "NVGPUDirect.kext v1.2.4 is pinned to macOS 15.x (Sequoia / KPI 24.0); detected macOS $OS_VER." >&2
+        echo "Refusing to install a mismatched kext that could block boot." >&2
+        exit 1
+    fi
+fi
+
+# 3. Refuse if nvgpu-brokerd is actively running
+if pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
+    echo "nvgpu-brokerd is currently running. Stop all eGPU sessions cleanly (never kill -9) before upgrading." >&2
+    exit 1
+fi
+
+# 4. Verify SIP is disabled so kmutil can link ad-hoc arm64e kext into AuxKC
+SIP_STATUS="$(csrutil status 2>&1 || true)"
+case "$SIP_STATUS" in
+    *"disabled"*)
+        ;;
+    *)
+        echo "System Integrity Protection (SIP) must be disabled in Recovery OS (1TR) before installing NVGPUDirect.kext." >&2
+        echo "Detected: $SIP_STATUS" >&2
+        echo "Boot into Recovery OS -> Startup Security Utility (Reduced Security + allow kexts) -> Terminal: csrutil disable" >&2
+        exit 1
+        ;;
+esac
+
+# 5. Preserve a clean rollback copy if an earlier kext was installed
+if [ -d /Library/Extensions/NVGPUDirect.kext ]; then
+    BACKUP_DIR="/Library/Application Support/NVGPU/rollback"
+    mkdir -p "$BACKUP_DIR"
+    rm -rf "$BACKUP_DIR/NVGPUDirect.kext.prev"
+    cp -R /Library/Extensions/NVGPUDirect.kext "$BACKUP_DIR/NVGPUDirect.kext.prev"
+fi
+
+exit 0

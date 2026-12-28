@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px; line-height: 1.5; color: #1d1d1f; margin: 12px; }
+  h2 { font-size: 14px; margin-top: 14px; margin-bottom: 6px; }
+  pre { background: #1e1e1e; color: #f5f5f7; padding: 8px 10px; border-radius: 6px; font-size: 12px; overflow-x: auto; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .warn { background: #fff4e5; border-left: 3px solid #d97706; padding: 8px 10px; border-radius: 4px; margin: 10px 0; }
+</style>
+</head>
+<body>
+<h2>Prerequisite: Lower Boot Security &amp; Disable SIP (One-Time, Recovery OS)</h2>
+<p>Because <code>NVGPUDirect.kext</code> is an ad-hoc signed <code>arm64e</code> kernel extension, macOS will reject it unless SIP is disabled first:</p>
+<ol>
+  <li>Shut down your Mac completely.</li>
+  <li>Press and <strong>hold the Power button</strong> until <em>"Loading startup options"</em> appears.</li>
+  <li>Click <strong>Options → Continue</strong> and authenticate.</li>
+  <li>Open <strong>Utilities → Startup Security Utility</strong> → select your macOS disk → <strong>Security Policy…</strong> → choose <strong>Reduced Security</strong> and check <strong>"Allow user management of kernel extensions from identified developers"</strong> → click OK.</li>
+  <li>Open <strong>Utilities → Terminal</strong> and run:
+    <pre>csrutil disable</pre>
+  </li>
+  <li>Reboot back into macOS and run this installer.</li>
+</ol>
+
+<div class="warn">
+  <strong>Safety Rules:</strong> Never hot-unplug the USB4 cable or run <code>kill -9</code> on <code>nvgpu-brokerd</code> while the eGPU is active. Keep <strong>NVGPU Monitor</strong> running in your menu bar — it automatically halts GSP safely before macOS sleeps and shows when unplugging is safe.
+</div>
+
+<h2>Easy Rollback &amp; Emergency Recovery</h2>
+<ul>
+  <li><strong>Normal uninstall:</strong> Run <code>sudo nvgpu uninstall</code> or double-click <code>/Library/Application Support/NVGPU/Uninstall NVGPU.command</code>, then reboot.</li>
+  <li><strong>Emergency boot recovery</strong> (if a kext ever prevents booting): Boot into Recovery OS → Terminal → run Apple's built-in panic medic:
+    <pre>kmutil trigger-panic-medic --volume-root "/Volumes/Macintosh HD"</pre>
+  </li>
+  <li><strong>Restore Full Security:</strong> Recovery OS → Terminal → <code>csrutil enable</code>, then Startup Security Utility → <strong>Full Security</strong>.</li>
+</ul>
+</body>
+</html>

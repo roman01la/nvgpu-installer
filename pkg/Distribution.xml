@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>NVGPU for macOS (RTX 50-Series Blackwell eGPU)</title>
+    <organization>com.local.nvgpu</organization>
+    <options customize="allow" require-scripts="true" hostArchitectures="arm64" rootVolumeOnly="true"/>
+
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <readme file="readme.html" mime-type="text/html"/>
+    <license file="license.txt" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+
+    <installation-check script="pm_install_check();"/>
+
+    <script><![CDATA[
+    function pm_install_check() {
+        var ver = system.version.ProductVersion;
+        if (system.compareVersions(ver, "15.0") < 0 || system.compareVersions(ver, "16.0") >= 0) {
+            my.result.title = "Unsupported macOS Version (" + ver + ")";
+            my.result.message = "NVGPUDirect.kext v1.2.4 is built against the macOS 15.x (Sequoia, KPI 24.0) kernel ABI. " +
+                "Installing a mismatched kext on a different major macOS release can prevent booting. " +
+                "Please use a build matching macOS " + ver + ".";
+            my.result.type = "Fatal";
+            return false;
+        }
+        return true;
+    }
+    ]]></script>
+
+    <choices-outline>
+        <line choice="choice_kext"/>
+        <line choice="choice_runtime"/>
+        <line choice="choice_menubar"/>
+        <line choice="choice_wine"/>
+    </choices-outline>
+
+    <choice id="choice_kext"
+            title="NVGPUDirect Kernel Extension (arm64e)"
+            description="Installs NVGPUDirect.kext v1.2.4 into /Library/Extensions for RTX 50-series (Blackwell) USB4/Thunderbolt eGPUs. Requires Reduced Security + SIP disabled in Recovery OS."
+            start_selected="true"
+            enabled="false">
+        <pkg-ref id="com.local.nvgpu.kext"/>
+    </choice>
+
+    <choice id="choice_runtime"
+            title="NVGPU Vulkan / Compute Runtime &amp; CLI"
+            description="Installs self-contained Universal Mesa NVK Vulkan ICD, GSP-RM compute runtime, nvgpu-brokerd, nvk-shaderd, and the /usr/local/bin/nvgpu CLI (zero Homebrew dependencies)."
+            start_selected="true"
+            enabled="false">
+        <pkg-ref id="com.local.nvgpu.runtime"/>
+    </choice>
+
+    <choice id="choice_menubar"
+            title="NVGPU Monitor Menu-Bar App (Recommended)"
+            description="Installs /Applications/NVGPU Monitor.app — shows live Safe-to-Unplug status and automatically halts GSP-RM safely before macOS sleeps."
+            start_selected="true">
+        <pkg-ref id="com.local.nvgpu.menubar"/>
+    </choice>
+
+    <choice id="choice_wine"
+            title="Windows Gaming Layer (DXVK + VKD3D-Proton + NVAPI)"
+            description="Installs open-source DirectX 8–12, DXVK-NVAPI, CUDA shim, and arm64 DXIL offload libraries for running Steam/Wine games via 'nvgpu run --steam'."
+            start_selected="true">
+        <pkg-ref id="com.local.nvgpu.wine"/>
+    </choice>
+
+    <pkg-ref id="com.local.nvgpu.kext" version="1.2.4" onConclusion="RequireRestart">nvgpu-kext.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.runtime" version="1.2.4">nvgpu-runtime.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.menubar" version="1.2.4">nvgpu-menubar.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.wine" version="1.2.4">nvgpu-wine.pkg</pkg-ref>
+</installer-gui-script>

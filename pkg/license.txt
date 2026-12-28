@@ -1,0 +1,18 @@
+NVGPU for macOS — MIT / Open Source Components Notice
+
+NVGPUDirect.kext, libnvgpu_compute, nvgpu-brokerd, NVGPU Monitor, and installer scripts
+are licensed under the MIT License.
+
+Bundled third-party open-source components retain their respective licenses:
+  - Mesa NVK / NAK (MIT)
+  - zstd (BSD-3-Clause / GPLv2 dual license)
+  - SPIRV-Tools (Apache-2.0)
+  - VKD3D-Proton (LGPL-2.1)
+  - DXVK (zlib)
+  - DXVK-NVAPI (MIT)
+
+Proprietary NVIDIA GSP-RM firmware blobs are NOT included in this package and are
+downloaded directly from NVIDIA by the user via 'sudo nvgpu setup'.
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+KERNEL EXTENSIONS RUN WITH FULL SYSTEM PRIVILEGES; KEEP A BACKUP BEFORE INSTALLING.

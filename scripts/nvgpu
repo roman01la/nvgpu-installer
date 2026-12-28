@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# Unified CLI for the NVGPU macOS Blackwell eGPU driver & Vulkan/DX12 stack.
+set -euo pipefail
+
+NVGPU_HOME="${NVGPU_HOME:-/Library/Application Support/NVGPU}"
+NVGPU_BIN="$NVGPU_HOME/bin"
+NVGPU_LIB="$NVGPU_HOME/lib"
+NVGPU_SHARE="$NVGPU_HOME/share"
+NVGPU_FW_DIR="${NVGPU_FW_DIR:-$NVGPU_HOME/firmware}"
+NVGPU_ICD="${NVGPU_ICD:-/usr/local/share/vulkan/icd.d/nouveau_icd.json}"
+NVGPU_KEXT="/Library/Extensions/NVGPUDirect.kext"
+NVGPU_BROKER_SOCK="${NVGPU_BROKER_SOCK:-/tmp/nvgpu_rtx5070.sock}"
+
+usage() {
+    cat <<'EOF'
+Usage: nvgpu <command> [options]
+
+Commands:
+  doctor                  Check SIP, kext, eGPU hardware, firmware, and Vulkan ICD
+  setup [opts]            Download & extract NVIDIA Blackwell GSP firmware (run with sudo)
+  status                  Show connected GPU status and whether nvgpu-brokerd is active
+  run -- <cmd> [args...]  Run a native macOS Vulkan/compute command on the eGPU
+  run --steam [args...]   Launch Sikarugir Steam.app on the eGPU (DX11/DX12/Vulkan)
+  run --steam-app <id>    Launch a Steam AppID via Sikarugir on the eGPU
+  run --wine <exe> [...]  Run a Windows executable in Sikarugir Wine on the eGPU
+  uninstall               Safely unload and remove NVGPUDirect.kext and all NVGPU files
+
+Examples:
+  sudo nvgpu setup
+  sudo nvgpu setup --driver-run ~/Downloads/NVIDIA-Linux-aarch64-620.85.02.run
+  nvgpu doctor
+  nvgpu run --steam
+  nvgpu run -- ./my_vulkan_app
+  sudo nvgpu uninstall
+EOF
+}
+
+cmd_doctor() {
+    local ok=1
+    echo "=== NVGPU macOS Diagnostics ==="
+
+    local arch osver
+    arch="$(uname -m)"
+    osver="$(sw_vers -productVersion)"
+    echo "Host:         macOS $osver ($arch)"
+    if [[ "$arch" != "arm64" ]]; then
+        echo "  [FAIL] Apple Silicon (arm64) is required."
+        ok=0
+    fi
+
+    local sip
+    sip="$(csrutil status 2>&1 || true)"
+    echo "SIP:          $sip"
+    if [[ "$sip" == *"enabled"* && "$sip" != *"disabled"* ]]; then
+        echo "  [FAIL] SIP is enabled. Disable SIP in Recovery OS (1TR): csrutil disable"
+        ok=0
+    fi
+
+    if [[ -d "$NVGPU_KEXT" ]]; then
+        echo "Kext bundle:  OK ($NVGPU_KEXT)"
+    else
+        echo "Kext bundle:  MISSING ($NVGPU_KEXT)"
+        ok=0
+    fi
+
+    if kmutil showloaded --list-only 2>/dev/null | grep -q "com.local.driver.NVGPUDirect"; then
+        echo "Kext loaded:  OK (com.local.driver.NVGPUDirect)"
+    else
+        echo "Kext loaded:  NOT LOADED (reboot after install or plug in eGPU)"
+        ok=0
+    fi
+
+    if ioreg -c NVGPUDriver -r -l 2>/dev/null | grep -q "NVGPUDriver"; then
+        echo "eGPU match:   OK (NVGPUDriver attached)"
+    else
+        echo "eGPU match:   NOT ATTACHED (connect USB4/Thunderbolt eGPU)"
+    fi
+
+    if python3 "$NVGPU_SHARE/nvgpu_firmware.py" --out "$NVGPU_FW_DIR" --check >/dev/null 2>&1; then
+        echo "Firmware:     OK ($NVGPU_FW_DIR)"
+    else
+        echo "Firmware:     MISSING -> run: sudo nvgpu setup"
+        ok=0
+    fi
+
+    if [[ -f "$NVGPU_ICD" ]]; then
+        echo "Vulkan ICD:   OK ($NVGPU_ICD)"
+    else
+        echo "Vulkan ICD:   MISSING ($NVGPU_ICD)"
+        ok=0
+    fi
+
+    if pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
+        echo "Broker:       ACTIVE (do NOT hot-unplug or sleep macOS while active)"
+    else
+        echo "Broker:       IDLE (safe to sleep or unplug eGPU)"
+    fi
+
+    if [[ "$ok" == "1" ]]; then
+        echo ""
+        echo "Result: READY"
+        return 0
+    else
+        echo ""
+        echo "Result: ACTION REQUIRED (see items above)"
+        return 1
+    fi
+}
+
+cmd_status() {
+    if pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
+        echo "Broker: RUNNING (pid $(pgrep -x nvgpu-brokerd | tr '\n' ' ')) — DO NOT unplug eGPU"
+    else
+        echo "Broker: STOPPED (safe to unplug eGPU)"
+    fi
+    if [[ -x "$NVGPU_BIN/nvgpu-ctl" ]]; then
+        "$NVGPU_BIN/nvgpu-ctl" info || true
+    fi
+}
+
+cmd_setup() {
+    python3 "$NVGPU_SHARE/nvgpu_firmware.py" --out "$NVGPU_FW_DIR" "$@"
+    echo ""
+    cmd_doctor || true
+}
+
+cmd_run() {
+    if [[ $# -lt 1 ]]; then
+        usage >&2
+        exit 2
+    fi
+
+    export NVGPU_FW_DIR
+    export NVGPU_BROKER_BIN="$NVGPU_BIN/nvgpu-brokerd"
+    export NVGPU_BROKER_SOCK
+    export NVGPU_SHADERD_BIN="$NVGPU_BIN/nvk-shaderd"
+    export NVK_SHADERD_SOCK="${NVK_SHADERD_SOCK:-/tmp/nvk_shaderd.sock}"
+    export NVGPU_VKD_BIN="$NVGPU_BIN/nvk-vkd"
+    export NVGPU_VKD_MOCK_LIB="$NVGPU_LIB/libvulkan_mock_arm64.dylib"
+    export NVK_VKD_VKD3D_SHADER_LIB="$NVGPU_LIB/libvkd3d_shader_arm64.dylib"
+    export VK_ICD_FILENAMES="$NVGPU_ICD"
+    export VK_DRIVER_FILES="$NVGPU_ICD"
+    export VK_LOADER_DRIVERS_SELECT="*nouveau*"
+    export MESA_DISK_CACHE_DATABASE="${MESA_DISK_CACHE_DATABASE:-1}"
+    export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-4G}"
+
+    local mode="$1"
+    if [[ "$mode" == "--" ]]; then
+        shift
+        export NVGPU_SESSION_MODE="native"
+        export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$@"
+    fi
+
+    # Wine / Sikarugir mode
+    local app="${SIKARUGIR_APP:-$HOME/Applications/Sikarugir/Steam.app}"
+    local wine_dir="$app/Contents/SharedSupport/wine"
+    local wine_bin="${NVGPU_WINE_BIN:-$wine_dir/bin/wine}"
+    local wineserver_bin="${NVGPU_WINESERVER_BIN:-$wine_dir/bin/wineserver}"
+    local prefix="${WINEPREFIX:-$app/Contents/SharedSupport/prefix}"
+    local fw="$app/Contents/Frameworks"
+    local dll_root="$NVGPU_HOME/wine-dlls"
+
+    if [[ ! -x "$wine_bin" ]]; then
+        echo "[nvgpu] Wine not found at $wine_bin" >&2
+        echo "[nvgpu] Install Sikarugir Steam.app or set SIKARUGIR_APP / NVGPU_WINE_BIN." >&2
+        exit 1
+    fi
+
+    export NVGPU_SESSION_MODE="wine"
+    export NVGPU_DLL_ROOT="$dll_root"
+    export WINESERVER_BIN="$wineserver_bin"
+    export SikarugirAppWine11=1
+    export WINEPREFIX="$prefix"
+    export WINEARCH=win64
+    export WINEESYNC=1
+    export WINEMSYNC="${WINEMSYNC:-1}"
+    export WINEDEBUG="${WINEDEBUG:--all}"
+    export VKD3D_DEBUG="${VKD3D_DEBUG:-none}"
+    export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-none}"
+    export ROSETTA_ADVERTISE_AVX=1
+
+    export WINEDLLPATH_DXVK="$dll_root"
+    export WINEDLLPATH_PREPEND="$dll_root"
+    export WINEDLLPATH="$dll_root:$wine_dir/lib/wine"
+    local win_dll_x64="Z:${dll_root//\//\\}\\x86_64-windows"
+    export WINEPATH="${WINEPATH:+${WINEPATH};}${win_dll_x64}"
+    local nv_ov="nvcuda=b"
+    if [[ -f "$dll_root/x86_64-windows/vkd3d_arm64_bridge.dll" ]]; then
+        nv_ov="${nv_ov};vkd3d_arm64_bridge=b"
+    fi
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}${nv_ov}"
+
+    local cache_base="${XDG_CACHE_HOME:-$HOME/.cache}/nvgpu"
+    export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$cache_base/vkd3d-cache}"
+    export DXVK_STATE_CACHE_PATH="${DXVK_STATE_CACHE_PATH:-$cache_base/dxvk-cache}"
+    mkdir -p "$VKD3D_SHADER_CACHE_PATH" "$DXVK_STATE_CACHE_PATH"
+
+    export DXVK_ENABLE_NVAPI="${DXVK_ENABLE_NVAPI:-1}"
+    export DXVK_NVAPI_ALLOW_OTHER_DRIVERS="${DXVK_NVAPI_ALLOW_OTHER_DRIVERS:-1}"
+    export DXVK_NVAPI_GPU_ARCH="${DXVK_NVAPI_GPU_ARCH:-AD100}"
+    export DXVK_NVAPI_DRIVER_VERSION="${DXVK_NVAPI_DRIVER_VERSION:-57283}"
+    export NVK_EXPERIMENTAL="${NVK_EXPERIMENTAL:-dlss,dlss_backwards_compat}"
+    export NVK_CUBIN_CACHE_DIR="${NVK_CUBIN_CACHE_DIR:-$HOME/.cache/mesa_shader_cache}"
+    if [[ -x "$NVGPU_BIN/nvk-ptxjit" ]]; then
+        export NVK_PTXJIT_CMD="${NVK_PTXJIT_CMD:-$NVGPU_BIN/nvk-ptxjit}"
+    fi
+    if [[ ",${VKD3D_CONFIG:-}," != *",no_gpu_upload_heap,"* && ",${VKD3D_CONFIG:-}," != *",gpu_upload_heap,"* ]]; then
+        export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}no_gpu_upload_heap"
+    fi
+    if [[ ",${VKD3D_CONFIG:-}," != *",no_staggered_submit,"* && ",${VKD3D_CONFIG:-}," != *",staggered_submit,"* ]]; then
+        export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}no_staggered_submit"
+    fi
+    export DYLD_FALLBACK_LIBRARY_PATH="${fw:+$fw:}$wine_dir/lib:$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+
+    local steam_exe="$prefix/drive_c/Program Files (x86)/Steam/steam.exe"
+    local steam_flags=()
+    if [[ "${STEAM_ENABLE_GPU:-0}" != "1" ]]; then
+        steam_flags+=(-cef-disable-gpu)
+    fi
+
+    if [[ "$mode" == "--steam" ]]; then
+        shift
+        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$steam_exe" "${steam_flags[@]}" "$@"
+    elif [[ "$mode" == "--steam-app" ]]; then
+        shift
+        if [[ $# -lt 1 ]]; then
+            echo "Usage: nvgpu run --steam-app <appid> [args...]" >&2
+            exit 2
+        fi
+        local appid="$1"
+        shift
+        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$steam_exe" -silent "${steam_flags[@]}" -applaunch "$appid" "$@"
+    elif [[ "$mode" == "--wine" ]]; then
+        shift
+        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$@"
+    else
+        # Convenience: treat unknown first arg without '--' as native command
+        export NVGPU_SESSION_MODE="native"
+        export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$@"
+    fi
+}
+
+cmd_uninstall() {
+    if [[ "$(id -u)" -ne 0 ]]; then
+        echo "Please run uninstall with sudo: sudo nvgpu uninstall" >&2
+        exit 1
+    fi
+    if pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
+        echo "Refusing to uninstall while nvgpu-brokerd is active." >&2
+        echo "Stop all running GPU apps/sessions cleanly first (never use kill -9)." >&2
+        exit 1
+    fi
+    echo "Unloading NVGPUDirect.kext (if loaded)..."
+    kmutil unload -b com.local.driver.NVGPUDirect 2>/dev/null || true
+    echo "Removing $NVGPU_KEXT ..."
+    rm -rf "$NVGPU_KEXT"
+    echo "Rebuilding Auxiliary Kernel Collection..."
+    kmutil rebuild || true
+    echo "Stopping NVGPU Monitor menu-bar app (if running)..."
+    pkill -x "NVGPU Monitor" 2>/dev/null || true
+    echo "Removing runtime files..."
+    rm -rf "$NVGPU_HOME"
+    rm -rf "/Applications/NVGPU Monitor.app"
+    rm -f "$NVGPU_ICD"
+    rm -f /usr/local/bin/nvgpu
+    echo ""
+    echo "NVGPU uninstalled. Reboot to finalize kernel collection removal."
+    echo "To restore Full Security, boot into Recovery OS -> csrutil enable -> Startup Security Utility -> Full Security."
+}
+
+case "${1:-}" in
+    doctor)    shift; cmd_doctor "$@" ;;
+    status)    shift; cmd_status "$@" ;;
+    setup)     shift; cmd_setup "$@" ;;
+    run)       shift; cmd_run "$@" ;;
+    uninstall) shift; cmd_uninstall "$@" ;;
+    -h|--help|"") usage ;;
+    *)
+        echo "Unknown command: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
