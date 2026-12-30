@@ -3,11 +3,10 @@
 <head>
 <meta charset="utf-8">
 <style>
-  body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px; line-height: 1.5; color: #1d1d1f; margin: 12px; }
+  body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px; line-height: 1.5; margin: 12px; }
   h2 { font-size: 14px; margin-top: 14px; margin-bottom: 6px; }
-  pre { background: #1e1e1e; color: #f5f5f7; padding: 8px 10px; border-radius: 6px; font-size: 12px; overflow-x: auto; }
+  pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin: 6px 0 6px 16px; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-  .warn { background: #fff4e5; border-left: 3px solid #d97706; padding: 8px 10px; border-radius: 4px; margin: 10px 0; }
 </style>
 </head>
 <body>
@@ -24,13 +23,12 @@
   <li>Reboot back into macOS and run this installer.</li>
 </ol>
 
-<div class="warn">
-  <strong>Safety Rules:</strong> Never hot-unplug the USB4 cable or run <code>kill -9</code> on <code>nv-vm</code> or <code>nvgpu-brokerd</code> while the eGPU is active. Keep <strong>NVGPU Monitor</strong> running in your menu bar — it automatically halts GSP safely before macOS sleeps and lets you control MetalFX Upscaling, Laptop Frame Generation, and the HUD live.
-</div>
+<h2>Safety Rules</h2>
+<p>Never hot-unplug the USB4 cable or run <code>kill -9</code> on <code>nv-vm</code> or <code>nvgpu-brokerd</code> while the eGPU is active. Keep <strong>NVGPU Monitor</strong> running in your menu bar — it automatically halts GSP safely before macOS sleeps and lets you control MetalFX Upscaling, Laptop Frame Generation, and the HUD live.</p>
 
 <h2>Easy Rollback &amp; Emergency Recovery</h2>
 <ul>
-  <li><strong>Normal uninstall:</strong> Run <code>sudo nvgpu uninstall</code> or double-click <code>/Library/Application Support/NVGPU/Uninstall NVGPU.command</code>, then reboot.</li>
+  <li><strong>Normal uninstall:</strong> Click <strong>NVGPU Monitor → Uninstall / Rollback NVGPU…</strong> (or run <code>sudo nvgpu uninstall</code> / double-click <code>/Library/Application Support/NVGPU/Uninstall NVGPU.command</code>), then reboot.</li>
   <li><strong>Emergency boot recovery</strong> (if a kext ever prevents booting): Boot into Recovery OS → Terminal → run Apple's built-in panic medic:
     <pre>kmutil trigger-panic-medic --volume-root "/Volumes/Macintosh HD"</pre>
   </li>

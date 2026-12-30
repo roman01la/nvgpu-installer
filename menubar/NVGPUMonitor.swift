@@ -77,6 +77,16 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         "/tmp/nvgpu_broker_sikarugir.log",
         "/tmp/nvgpu_setup.log",
     ]
+    private enum StatusIconState: Hashable {
+        case disconnected
+        case ready
+        case active
+        case setupNeeded
+        case installing
+    }
+
+    private var iconCache: [StatusIconState: NSImage] = [:]
+
     private let settingsPath = (NSHomeDirectory() as NSString).appendingPathComponent(".config/nvgpu/settings.conf")
     private let launchAgentPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/LaunchAgents/com.local.nvgpu.monitor.plist")
 
@@ -471,8 +481,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setupMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
-        statusItem.button?.title = "● eGPU"
+        setStatusIcon(state: .disconnected, tooltip: "Checking eGPU status…")
 
         let menu = NSMenu()
         menu.delegate = self
@@ -649,17 +658,142 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             && fm.fileExists(atPath: "\(nvgpuHome)/vm/initrd_vkd.cpio")
     }
 
-    private func setStatusDot(color: NSColor, text: String, tooltip: String) {
+    private func drawStatusIcon(for state: StatusIconState) -> NSImage {
+        let size = NSSize(width: 20, height: 18)
+        let img = NSImage(size: size, flipped: false) { _ in
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+
+            // Left PCIe I/O bracket
+            let bracket = NSBezierPath()
+            bracket.move(to: NSPoint(x: 1.0, y: 15.5))
+            bracket.line(to: NSPoint(x: 2.75, y: 15.5))
+            bracket.line(to: NSPoint(x: 2.75, y: 2.25))
+            bracket.lineWidth = 1.45
+            bracket.lineCapStyle = .round
+            bracket.lineJoinStyle = .round
+            bracket.stroke()
+
+            // Bottom PCIe gold-finger connector tabs
+            NSBezierPath(roundedRect: NSRect(x: 5.4, y: 2.4, width: 2.0, height: 1.9), xRadius: 0.45, yRadius: 0.45).fill()
+            NSBezierPath(roundedRect: NSRect(x: 8.6, y: 2.4, width: 6.6, height: 1.9), xRadius: 0.45, yRadius: 0.45).fill()
+
+            // GPU card shroud
+            let shroud = NSBezierPath(roundedRect: NSRect(x: 2.75, y: 4.25, width: 15.75, height: 10.0), xRadius: 2.0, yRadius: 2.0)
+            let cx: CGFloat = 13.0
+            let cy: CGFloat = 9.25
+
+            if state == .active {
+                shroud.fill()
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current?.compositingOperation = .destinationOut
+
+                // Two left cooling vent slits
+                let vents = NSBezierPath()
+                vents.move(to: NSPoint(x: 5.1, y: 10.75))
+                vents.line(to: NSPoint(x: 6.9, y: 10.75))
+                vents.move(to: NSPoint(x: 5.1, y: 7.75))
+                vents.line(to: NSPoint(x: 6.9, y: 7.75))
+                vents.lineWidth = 1.35
+                vents.lineCapStyle = .round
+                vents.stroke()
+
+                // Power lightning bolt cutout
+                let bolt = NSBezierPath()
+                bolt.move(to: NSPoint(x: 13.65, y: 12.85))
+                bolt.line(to: NSPoint(x: 10.65, y: 9.0))
+                bolt.line(to: NSPoint(x: 12.65, y: 9.0))
+                bolt.line(to: NSPoint(x: 12.05, y: 5.65))
+                bolt.line(to: NSPoint(x: 15.05, y: 9.5))
+                bolt.line(to: NSPoint(x: 13.05, y: 9.5))
+                bolt.close()
+                bolt.fill()
+
+                NSGraphicsContext.restoreGraphicsState()
+            } else {
+                shroud.lineWidth = 1.45
+                shroud.stroke()
+
+                // Two left cooling vent slits
+                let vents = NSBezierPath()
+                vents.move(to: NSPoint(x: 5.1, y: 10.75))
+                vents.line(to: NSPoint(x: 6.9, y: 10.75))
+                vents.move(to: NSPoint(x: 5.1, y: 7.75))
+                vents.line(to: NSPoint(x: 6.9, y: 7.75))
+                vents.lineWidth = 1.3
+                vents.lineCapStyle = .round
+                vents.stroke()
+
+                switch state {
+                case .ready, .disconnected:
+                    // Outer fan ring
+                    let ring = NSBezierPath(ovalIn: NSRect(x: cx - 3.05, y: cy - 3.05, width: 6.1, height: 6.1))
+                    ring.lineWidth = 1.2
+                    ring.stroke()
+
+                    // Center hub
+                    NSBezierPath(ovalIn: NSRect(x: cx - 0.9, y: cy - 0.9, width: 1.8, height: 1.8)).fill()
+
+                    // 4 angled impeller blades
+                    let blades = NSBezierPath()
+                    for deg in [35.0, 125.0, 215.0, 305.0] {
+                        let a0 = CGFloat(deg * .pi / 180.0)
+                        let a1 = CGFloat((deg + 22.0) * .pi / 180.0)
+                        blades.move(to: NSPoint(x: cx + cos(a0) * 0.85, y: cy + sin(a0) * 0.85))
+                        blades.line(to: NSPoint(x: cx + cos(a1) * 2.75, y: cy + sin(a1) * 2.75))
+                    }
+                    blades.lineWidth = 1.15
+                    blades.lineCapStyle = .round
+                    blades.stroke()
+
+                case .setupNeeded:
+                    let mark = NSBezierPath()
+                    mark.move(to: NSPoint(x: cx, y: 11.85))
+                    mark.line(to: NSPoint(x: cx, y: 8.65))
+                    mark.lineWidth = 1.6
+                    mark.lineCapStyle = .round
+                    mark.stroke()
+                    NSBezierPath(ovalIn: NSRect(x: cx - 0.85, y: 6.7 - 0.85, width: 1.7, height: 1.7)).fill()
+
+                case .installing:
+                    let arrow = NSBezierPath()
+                    arrow.move(to: NSPoint(x: cx, y: 11.95))
+                    arrow.line(to: NSPoint(x: cx, y: 6.85))
+                    arrow.move(to: NSPoint(x: 11.15, y: 8.65))
+                    arrow.line(to: NSPoint(x: cx, y: 6.75))
+                    arrow.line(to: NSPoint(x: 14.85, y: 8.65))
+                    arrow.lineWidth = 1.45
+                    arrow.lineCapStyle = .round
+                    arrow.lineJoinStyle = .round
+                    arrow.stroke()
+
+                case .active:
+                    break
+                }
+            }
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    private func setStatusIcon(state: StatusIconState, tooltip: String) {
         guard let btn = statusItem.button else { return }
-        let title = NSMutableAttributedString(
-            string: "● ",
-            attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 12, weight: .bold)]
-        )
-        title.append(NSAttributedString(
-            string: text,
-            attributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 12, weight: .medium)]
-        ))
-        btn.attributedTitle = title
+        let icon: NSImage
+        if let cached = iconCache[state] {
+            icon = cached
+        } else {
+            let built = drawStatusIcon(for: state)
+            iconCache[state] = built
+            icon = built
+        }
+        btn.title = ""
+        btn.attributedTitle = NSAttributedString()
+        btn.imagePosition = .imageOnly
+        btn.imageScaling = .scaleNone
+        btn.image = icon
+        btn.appearsDisabled = (state == .disconnected)
+        btn.setAccessibilityLabel("NVGPU Monitor")
         btn.toolTip = tooltip
     }
 
@@ -684,9 +818,8 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
 
                 if self.isInstallingRuntime {
-                    self.setStatusDot(
-                        color: .systemBlue,
-                        text: "Installing Runtime…",
+                    self.setStatusIcon(
+                        state: .installing,
                         tooltip: "Downloading & extracting NVIDIA 620.85.02 GSP firmware and Linux VM overlay"
                     )
                     self.statusHeaderItem.title = "Installing NVIDIA Runtime & Firmware…"
@@ -706,18 +839,16 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         parts.append("Broker · PID \(bPids.map(String.init).joined(separator: ", "))")
                     }
                     let summary = parts.joined(separator: " + ")
-                    self.setStatusDot(
-                        color: .systemOrange,
-                        text: "eGPU Active",
+                    self.setStatusIcon(
+                        state: .active,
                         tooltip: "\(summary) — do NOT hot-unplug USB4 cable"
                     )
                     self.statusHeaderItem.title = "eGPU ACTIVE (\(summary)) — Do Not Unplug"
                     self.hwDetailItem.title = attached ? "Hardware: Blackwell eGPU Attached" : "Hardware: Active Session"
                     self.stopEgpuItem.isEnabled = true
                 } else if self.isStartingSession {
-                    self.setStatusDot(
-                        color: .systemOrange,
-                        text: "Starting eGPU…",
+                    self.setStatusIcon(
+                        state: .active,
                         tooltip: "Booting ARM64 Linux VM and initializing RTX 50-series GPU"
                     )
                     self.statusHeaderItem.title = "Starting eGPU Session…"
@@ -725,18 +856,16 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.stopEgpuItem.isEnabled = true
                 } else if attached {
                     let ready = fwOk || vmOk
-                    self.setStatusDot(
-                        color: ready ? .systemGreen : .systemYellow,
-                        text: ready ? "eGPU Ready" : "eGPU Setup",
+                    self.setStatusIcon(
+                        state: ready ? .ready : .setupNeeded,
                         tooltip: ready ? "eGPU idle — safe to sleep or unplug" : "eGPU attached — click Install / Update NVIDIA Runtime"
                     )
                     self.statusHeaderItem.title = ready ? "eGPU Idle — Safe to Unplug" : "eGPU Attached — Setup Needed"
                     self.hwDetailItem.title = "Hardware: Blackwell eGPU Attached"
                     self.stopEgpuItem.isEnabled = false
                 } else {
-                    self.setStatusDot(
-                        color: .secondaryLabelColor,
-                        text: "No eGPU",
+                    self.setStatusIcon(
+                        state: .disconnected,
                         tooltip: "No NVGPUDriver device attached (plug in eGPU or reboot after kext install)"
                     )
                     self.statusHeaderItem.title = "No eGPU Detected — Safe"
@@ -829,7 +958,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         userInitiatedStop = false
         isStartingSession = true
-        setStatusDot(color: .systemOrange, text: "Starting eGPU…", tooltip: "Starting \(label) on RTX 50-series eGPU")
+        setStatusIcon(state: .active, tooltip: "Starting \(label) on RTX 50-series eGPU")
 
         let fm = FileManager.default
         fm.createFile(atPath: sessionLog, contents: nil, attributes: nil)
@@ -1091,7 +1220,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !vmPids().isEmpty || !brokerPids().isEmpty {
             showAlert(
                 title: "eGPU Is Active",
-                message: "Click \"Stop eGPU Safely (SIGTERM)\" and wait for the green dot before uninstalling NVGPU.",
+                message: "Click \"Stop eGPU Safely (SIGTERM)\" and wait until the eGPU is idle before uninstalling NVGPU.",
                 style: .warning
             )
             return

@@ -48,7 +48,7 @@ Because `NVGPUDirect.kext` is an ad-hoc signed `arm64e` kernel extension, Apple 
 - **MetalFX Upscaling:** `Automatic (Sub-Native → Retina)` / `Only When DLSS Upscaling Is On` / `Always 2× Supersample` / `Off`, plus **CAS Sharpening** (`Auto`, `0.25`, `0.45`, `0.70`, `Off`).
 - **Laptop Frame Generation:** `Automatic (Non-DLSS-FG Games)` / `Always On (Force 2× When DLSS-FG Off)` / `Off`.
 - **Performance Overlay (HUD):** `Off` / `Top-Left` / `Top-Right` / `Bottom-Left` / `Bottom-Right`.
-- **Safe Sleep & Unplug Protection:** **Green (`eGPU Ready`)** = safe to sleep/unplug; **Orange (`eGPU Active`)** = `nv-vm` or `nvgpu-brokerd` running (do not hot-unplug). Intercepts macOS sleep via `IORegisterForSystemPower` and halts GSP cleanly via `SIGTERM`.
+- **Safe Sleep & Unplug Protection:** **Outline GPU** = idle & safe to sleep/unplug; **Filled GPU with bolt** = `nv-vm` or `nvgpu-brokerd` active (do not hot-unplug); **Dimmed GPU** = no eGPU attached. Intercepts macOS sleep via `IORegisterForSystemPower` and halts GSP cleanly via `SIGTERM`.
 
 *(Explicit startup environment variables like `NVGPU_METALFX_UPSCALE`, `NVGPU_METALFX_CAS`/`NVGPU_CAS_SHARPEN`, `NVGPU_MAC_FG`, and `NV_HUD` override the menu-bar setting for that launch.)*
 
