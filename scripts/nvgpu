@@ -479,6 +479,7 @@ cmd_run() {
     export VK_DRIVER_FILES="$NVGPU_THUNK_ICD"
     export VK_LOADER_DRIVERS_SELECT="*nouveau*"
 
+    unset D3DMETAL DXMT WINEDLLPATH_D3DMETAL WINEDLLPATH_DXMT WINEDLLPATH_D9VK WINEDLLPATH_CNCD
     export WINEDLLPATH_DXVK="$dll_root"
     export WINEDLLPATH_PREPEND="$dll_root"
     export WINEDLLPATH="$dll_root:$wine_dir/lib/wine"
@@ -510,6 +511,9 @@ cmd_run() {
 
     if [[ "$mode" == "--steam" ]]; then
         shift
+        if [[ $# -eq 0 ]] && pgrep -fi "steam\\.exe" >/dev/null 2>&1; then
+            set -- "steam://open/main"
+        fi
         exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$steam_exe" "${steam_flags[@]}" "$@"
     elif [[ "$mode" == "--steam-app" ]]; then
         shift

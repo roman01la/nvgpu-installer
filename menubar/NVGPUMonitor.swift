@@ -961,8 +961,14 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setStatusIcon(state: .active, tooltip: "Starting \(label) on RTX 50-series eGPU")
 
         let fm = FileManager.default
-        fm.createFile(atPath: sessionLog, contents: nil, attributes: nil)
+        let sessionActive = !vmPids().isEmpty || !brokerPids().isEmpty
+        if !sessionActive || !fm.fileExists(atPath: sessionLog) {
+            fm.createFile(atPath: sessionLog, contents: nil, attributes: nil)
+        }
         let logHandle = FileHandle(forWritingAtPath: sessionLog)
+        if sessionActive {
+            logHandle?.seekToEndOfFile()
+        }
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: nvgpuCli)

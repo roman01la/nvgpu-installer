@@ -300,17 +300,17 @@ codesign -f -s - "$APP_BUNDLE"
 echo "==> Staging Windows Gaming Layer (d3d12-vm-proxy, DXVK 3.2.1, NVAPI, open-source NGX, MetalFX/Mac-FG)"
 WINE_HOME="$STAGE/wine_root/Library/Application Support/NVGPU"
 
-# Real DXVK DLLs (dereference symlinks from d3d12-vm-dlls if dxvk-3.2.1 tree isn't separate)
+# Real DXVK DLLs (prefer d3d12-vm-dlls Wine-builtin macOS DXVK3; fallback to dxvk-3.2.1)
 for dll in d3d8.dll d3d9.dll d3d10core.dll d3d11.dll dxgi.dll; do
-    if [[ -f "$WINSTACK_REPO/dxvk-3.2.1/x64/$dll" ]]; then
-        cp "$WINSTACK_REPO/dxvk-3.2.1/x64/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
-    elif [[ -e "$DLL_SRC/x86_64-windows/$dll" ]]; then
+    if [[ -e "$DLL_SRC/x86_64-windows/$dll" ]]; then
         cp -L "$DLL_SRC/x86_64-windows/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
+    elif [[ -f "$WINSTACK_REPO/dxvk-3.2.1/x64/$dll" ]]; then
+        cp "$WINSTACK_REPO/dxvk-3.2.1/x64/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
     fi
-    if [[ -f "$WINSTACK_REPO/dxvk-3.2.1/x32/$dll" ]]; then
-        cp "$WINSTACK_REPO/dxvk-3.2.1/x32/$dll" "$WINE_HOME/wine-dlls/i386-windows/$dll"
-    elif [[ -e "$DLL_SRC/i386-windows/$dll" ]]; then
+    if [[ -e "$DLL_SRC/i386-windows/$dll" ]]; then
         cp -L "$DLL_SRC/i386-windows/$dll" "$WINE_HOME/wine-dlls/i386-windows/$dll"
+    elif [[ -f "$WINSTACK_REPO/dxvk-3.2.1/x32/$dll" ]]; then
+        cp "$WINSTACK_REPO/dxvk-3.2.1/x32/$dll" "$WINE_HOME/wine-dlls/i386-windows/$dll"
     fi
 done
 
@@ -325,6 +325,31 @@ for dll in nvapi.dll; do
         cp -L "$DLL_SRC/i386-windows/$dll" "$WINE_HOME/wine-dlls/i386-windows/$dll"
     fi
 done
+
+# Ensure every staged PE DLL carries the "Wine builtin DLL" signature at 0x40
+# so Wine's ntdll loader resolves it via WINEDLLPATH across Steam child processes
+# (even after steam.exe sanitizes Windows PATH).
+python3 - "$WINE_HOME/wine-dlls" <<'PY'
+import struct, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+sig = b"Wine builtin DLL\x00"
+count = 0
+for arch in ("x86_64-windows", "i386-windows"):
+    for p in sorted((root / arch).glob("*.dll")):
+        data = bytearray(p.read_bytes())
+        lfa = struct.unpack_from("<I", data, 0x3c)[0]
+        if data[0x40:0x50] != b"Wine builtin DLL":
+            if lfa < 0x40 + len(sig):
+                raise SystemExit(f"ERROR: {p} has e_lfanew=0x{lfa:x} (< 0x51), cannot stamp Wine builtin DLL signature")
+            data[0x40:lfa] = b"\x00" * (lfa - 0x40)
+            data[0x40:0x40 + len(sig)] = sig
+            p.write_bytes(data)
+        assert p.read_bytes()[0x40:0x50] == b"Wine builtin DLL", f"Missing Wine builtin signature in {p}"
+        count += 1
+print(f"    PASS: Verified 'Wine builtin DLL' signature on all {count} staged PE DLLs")
+PY
 for so in d3d12core.so nvcuda.so; do
     if [[ -f "$DLL_SRC/x86_64-unix/$so" ]]; then
         cp "$DLL_SRC/x86_64-unix/$so" "$WINE_HOME/wine-dlls/x86_64-unix/$so"
