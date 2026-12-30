@@ -2,37 +2,261 @@
 # Unified CLI for the NVGPU macOS Blackwell eGPU driver & Vulkan/DX12 stack.
 set -euo pipefail
 
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin${PATH:+:$PATH}"
+export LANG="${LANG:-en_US.UTF-8}"
+export LC_CTYPE="${LC_CTYPE:-UTF-8}"
+
 NVGPU_HOME="${NVGPU_HOME:-/Library/Application Support/NVGPU}"
 NVGPU_BIN="$NVGPU_HOME/bin"
 NVGPU_LIB="$NVGPU_HOME/lib"
 NVGPU_SHARE="$NVGPU_HOME/share"
+NVGPU_VM_DIR="${NVGPU_VM_DIR:-$NVGPU_HOME/vm}"
 NVGPU_FW_DIR="${NVGPU_FW_DIR:-$NVGPU_HOME/firmware}"
 NVGPU_ICD="${NVGPU_ICD:-/usr/local/share/vulkan/icd.d/nouveau_icd.json}"
+NVGPU_THUNK_ICD="${NVGPU_THUNK_ICD:-$NVGPU_SHARE/nouveau_thunk_icd.x86_64.json}"
 NVGPU_KEXT="/Library/Extensions/NVGPUDirect.kext"
 NVGPU_BROKER_SOCK="${NVGPU_BROKER_SOCK:-/tmp/nvgpu_rtx5070.sock}"
+NVK_VKD_SOCK="${NVK_VKD_SOCK:-/tmp/nvk_vkd.sock}"
+NVGPU_SETTINGS="${NVGPU_SETTINGS:-$HOME/.config/nvgpu/settings.conf}"
+
+# Populated by resolve_wrapper_layout / auto_detect_steam_wrapper
+WRAP_APP=""
+WRAP_WINE_DIR=""
+WRAP_WINE_BIN=""
+WRAP_WINESERVER_BIN=""
+WRAP_PREFIX=""
+WRAP_STEAM_EXE=""
 
 usage() {
     cat <<'EOF'
 Usage: nvgpu <command> [options]
 
 Commands:
-  doctor                  Check SIP, kext, eGPU hardware, firmware, and Vulkan ICD
-  setup [opts]            Download & extract NVIDIA Blackwell GSP firmware (run with sudo)
-  status                  Show connected GPU status and whether nvgpu-brokerd is active
-  run -- <cmd> [args...]  Run a native macOS Vulkan/compute command on the eGPU
-  run --steam [args...]   Launch Sikarugir Steam.app on the eGPU (DX11/DX12/Vulkan)
-  run --steam-app <id>    Launch a Steam AppID via Sikarugir on the eGPU
-  run --wine <exe> [...]  Run a Windows executable in Sikarugir Wine on the eGPU
-  uninstall               Safely unload and remove NVGPUDirect.kext and all NVGPU files
+  doctor                  Check SIP, kext, eGPU hardware, GSP firmware, Linux VM, Steam, and ICDs
+  detect-steam            Show auto-detected Wine Steam wrapper and installed games
+  setup [opts]            Download & extract NVIDIA 620.85.02 GSP firmware + Linux VM runtime (sudo)
+  status                  Show connected GPU status and active nv-vm / nvgpu-brokerd sessions
+  run -- <cmd> [args...]  Run a native macOS Vulkan/compute command on the eGPU (nvgpu-brokerd)
+  run --steam [args...]   Launch auto-detected Steam wrapper on the eGPU (nvidia-linux-d3d12 / nv-vm)
+  run --steam-app <id>    Launch a Steam AppID on the eGPU
+  run --wine <exe> [...]  Run a Windows executable in the detected Wine wrapper on the eGPU
+  uninstall [--from-gui]  Safely unload and remove NVGPUDirect.kext and all NVGPU files
 
 Examples:
   sudo nvgpu setup
-  sudo nvgpu setup --driver-run ~/Downloads/NVIDIA-Linux-aarch64-620.85.02.run
   nvgpu doctor
+  nvgpu detect-steam
   nvgpu run --steam
   nvgpu run -- ./my_vulkan_app
   sudo nvgpu uninstall
 EOF
+}
+
+read_setting_value() {
+    local want_key="$1"
+    [[ -f "$NVGPU_SETTINGS" ]] || return 0
+    while IFS='=' read -r raw_k raw_v || [[ -n "${raw_k:-}" ]]; do
+        raw_k="${raw_k#"${raw_k%%[![:space:]]*}"}"
+        raw_k="${raw_k%"${raw_k##*[![:space:]]}"}"
+        [[ -z "$raw_k" || "$raw_k" == \#* ]] && continue
+        if [[ "$raw_k" == "$want_key" ]]; then
+            raw_v="${raw_v:-}"
+            raw_v="${raw_v#"${raw_v%%[![:space:]]*}"}"
+            raw_v="${raw_v%"${raw_v##*[![:space:]]}"}"
+            printf '%s\n' "$raw_v"
+            return 0
+        fi
+    done < "$NVGPU_SETTINGS"
+}
+
+resolve_wrapper_layout() {
+    local cand="$1"
+    local require_steam="${2:-1}"
+    [[ -d "$cand" ]] || return 1
+
+    local wdir="" wbin="" wsbin=""
+    local d
+    for d in \
+        "$cand/Contents/SharedSupport/wine" \
+        "$cand/Contents/Frameworks/wine" \
+        "$cand/Contents/Resources/wine"; do
+        if [[ -x "$d/bin/wineserver" ]]; then
+            if [[ -x "$d/bin/wine" ]]; then
+                wdir="$d"; wbin="$d/bin/wine"; wsbin="$d/bin/wineserver"; break
+            elif [[ -x "$d/bin/wine64" ]]; then
+                wdir="$d"; wbin="$d/bin/wine64"; wsbin="$d/bin/wineserver"; break
+            fi
+        fi
+    done
+    [[ -n "$wbin" ]] || return 1
+
+    local pfx=""
+    for d in \
+        "$cand/Contents/SharedSupport/prefix" \
+        "$cand/Contents/Resources" \
+        "$cand"; do
+        if [[ -d "$d/drive_c" ]]; then
+            pfx="$d"; break
+        fi
+    done
+    [[ -n "$pfx" ]] || return 1
+
+    local steam=""
+    for d in \
+        "$pfx/drive_c/Program Files (x86)/Steam/steam.exe" \
+        "$pfx/drive_c/Program Files/Steam/steam.exe"; do
+        if [[ -f "$d" ]]; then
+            steam="$d"; break
+        fi
+    done
+    if [[ "$require_steam" == "1" && -z "$steam" ]]; then
+        return 1
+    fi
+
+    WRAP_APP="$cand"
+    WRAP_WINE_DIR="$wdir"
+    WRAP_WINE_BIN="$wbin"
+    WRAP_WINESERVER_BIN="$wsbin"
+    WRAP_PREFIX="$pfx"
+    WRAP_STEAM_EXE="$steam"
+    return 0
+}
+
+auto_detect_steam_wrapper() {
+    local require_steam="${1:-1}"
+
+    # 1. Explicit environment override
+    if [[ -n "${SIKARUGIR_APP:-}" ]]; then
+        resolve_wrapper_layout "$SIKARUGIR_APP" "$require_steam" && return 0
+        # Allow explicit prefix/wine binary overrides below when caller set NVGPU_WINE_BIN
+        [[ -n "${NVGPU_WINE_BIN:-}" ]] && return 1
+    fi
+
+    # 2. Saved menu-bar preference in ~/.config/nvgpu/settings.conf
+    local saved
+    saved="$(read_setting_value "steam_app")"
+    if [[ -n "$saved" ]] && resolve_wrapper_layout "$saved" "$require_steam"; then
+        return 0
+    fi
+
+    # 3. Scan standard macOS Wine wrapper locations (strictly requires embedded wine + optional steam.exe)
+    local dirs=(
+        "$HOME/Applications/Sikarugir"
+        "/Applications/Sikarugir"
+        "$HOME/Applications/Kegworks"
+        "/Applications/Kegworks"
+        "$HOME/Applications/Games"
+        "$HOME/Applications/Wineskin"
+        "$HOME/Applications"
+        "/Applications"
+    )
+    local first_any=""
+    local dir app base
+    for dir in "${dirs[@]}"; do
+        [[ -d "$dir" ]] || continue
+        for app in "$dir"/*.app; do
+            [[ -d "$app" ]] || continue
+            if resolve_wrapper_layout "$app" "$require_steam"; then
+                base="$(basename "$app" | tr '[:upper:]' '[:lower:]')"
+                if [[ "$base" == *steam* ]]; then
+                    return 0
+                fi
+                [[ -z "$first_any" ]] && first_any="$app"
+            fi
+        done
+    done
+    if [[ -n "$first_any" ]] && resolve_wrapper_layout "$first_any" "$require_steam"; then
+        return 0
+    fi
+    return 1
+}
+
+list_steam_games_py() {
+    local steam_exe="$1"
+    local prefix="$2"
+    python3 - "$steam_exe" "$prefix" <<'PY'
+from __future__ import annotations
+import os, re, sys
+from pathlib import Path
+
+steam_exe = Path(sys.argv[1])
+prefix = Path(sys.argv[2])
+steam_dir = steam_exe.parent
+steamapps_dirs = [steam_dir / "steamapps"]
+
+def map_win_path(raw: str) -> Path | None:
+    p = raw.replace("\\\\", "\\").strip()
+    if len(p) >= 3 and p[1:3] == ":\\":
+        drive = p[0].lower()
+        rest = p[3:].replace("\\", "/")
+        if drive == "z":
+            return Path("/") / rest
+        if drive == "c":
+            return prefix / "drive_c" / rest
+        dos = prefix / "dosdevices" / f"{drive}:"
+        if dos.exists():
+            return dos / rest
+    return None
+
+vdf = steam_dir / "steamapps" / "libraryfolders.vdf"
+if vdf.is_file():
+    try:
+        txt = vdf.read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r'"path"\s+"([^"]+)"', txt):
+            mapped = map_win_path(m.group(1))
+            if mapped:
+                cand = mapped / "steamapps"
+                if cand.is_dir() and cand not in steamapps_dirs:
+                    steamapps_dirs.append(cand)
+    except OSError:
+        pass
+
+skip_ids = {"228980"}  # Steamworks Common Redistributables
+skip_prefixes = ("proton ", "steam linux runtime", "steamworks ")
+games = {}
+for sdir in steamapps_dirs:
+    if not sdir.is_dir():
+        continue
+    for acf in sdir.glob("appmanifest_*.acf"):
+        try:
+            txt = acf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m_id = re.search(r'"appid"\s+"(\d+)"', txt)
+        m_nm = re.search(r'"name"\s+"([^"]+)"', txt)
+        if not (m_id and m_nm):
+            continue
+        aid, name = m_id.group(1), m_nm.group(1)
+        if aid in skip_ids or name.lower().startswith(skip_prefixes):
+            continue
+        games[aid] = name
+
+for aid, name in sorted(games.items(), key=lambda kv: kv[1].lower()):
+    print(f"{aid}\t{name}")
+PY
+}
+
+cmd_detect_steam() {
+    if ! auto_detect_steam_wrapper 1; then
+        echo "No Windows Wine Steam wrapper detected." >&2
+        echo "Install Sikarugir/Kegworks Steam.app or choose one in NVGPU Monitor -> Steam Installation." >&2
+        return 1
+    fi
+    echo "Wrapper:    $WRAP_APP"
+    echo "Wine:       $WRAP_WINE_BIN"
+    echo "Wineserver: $WRAP_WINESERVER_BIN"
+    echo "Prefix:     $WRAP_PREFIX"
+    echo "Steam.exe:  $WRAP_STEAM_EXE"
+    local games
+    games="$(list_steam_games_py "$WRAP_STEAM_EXE" "$WRAP_PREFIX")"
+    if [[ -n "$games" ]]; then
+        echo "Games:"
+        while IFS=$'\t' read -r aid name; do
+            printf '  %s\t%s\n' "$aid" "$name"
+        done <<< "$games"
+    else
+        echo "Games:      (none found yet)"
+    fi
 }
 
 cmd_doctor() {
@@ -77,23 +301,46 @@ cmd_doctor() {
     fi
 
     if python3 "$NVGPU_SHARE/nvgpu_firmware.py" --out "$NVGPU_FW_DIR" --check >/dev/null 2>&1; then
-        echo "Firmware:     OK ($NVGPU_FW_DIR)"
+        echo "GSP firmware: OK ($NVGPU_FW_DIR)"
     else
-        echo "Firmware:     MISSING -> run: sudo nvgpu setup"
+        echo "GSP firmware: MISSING -> click Install / Update NVIDIA Runtime in NVGPU Monitor"
+        ok=0
+    fi
+
+    if [[ -x "$NVGPU_BIN/nv-vm" && -f "$NVGPU_VM_DIR/Image" && -f "$NVGPU_VM_DIR/nv_vm_vkd.dtb" && -f "$NVGPU_VM_DIR/initrd_vkd.cpio" ]]; then
+        echo "Linux VM:     OK ($NVGPU_VM_DIR/initrd_vkd.cpio)"
+    else
+        echo "Linux VM:     MISSING -> click Install / Update NVIDIA Runtime in NVGPU Monitor"
         ok=0
     fi
 
     if [[ -f "$NVGPU_ICD" ]]; then
-        echo "Vulkan ICD:   OK ($NVGPU_ICD)"
+        echo "Native ICD:   OK ($NVGPU_ICD)"
     else
-        echo "Vulkan ICD:   MISSING ($NVGPU_ICD)"
+        echo "Native ICD:   MISSING ($NVGPU_ICD)"
         ok=0
     fi
 
-    if pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
-        echo "Broker:       ACTIVE (do NOT hot-unplug or sleep macOS while active)"
+    if [[ -f "$NVGPU_THUNK_ICD" ]]; then
+        echo "Wine ICD:     OK ($NVGPU_THUNK_ICD)"
     else
-        echo "Broker:       IDLE (safe to sleep or unplug eGPU)"
+        echo "Wine ICD:     MISSING ($NVGPU_THUNK_ICD)"
+        ok=0
+    fi
+
+    if auto_detect_steam_wrapper 1; then
+        echo "Steam app:    OK ($WRAP_APP)"
+    else
+        echo "Steam app:    NOT FOUND (install Sikarugir Steam.app or select in NVGPU Monitor)"
+    fi
+
+    local vm_p b_p
+    vm_p="$(pgrep -x nv-vm 2>/dev/null | tr '\n' ' ' || true)"
+    b_p="$(pgrep -x nvgpu-brokerd 2>/dev/null | tr '\n' ' ' || true)"
+    if [[ -n "$vm_p" || -n "$b_p" ]]; then
+        echo "Session:      ACTIVE (nv-vm=[${vm_p% }] nvgpu-brokerd=[${b_p% }]) — do NOT hot-unplug or sleep"
+    else
+        echo "Session:      IDLE (safe to sleep or unplug eGPU)"
     fi
 
     if [[ "$ok" == "1" ]]; then
@@ -108,10 +355,21 @@ cmd_doctor() {
 }
 
 cmd_status() {
-    if pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
-        echo "Broker: RUNNING (pid $(pgrep -x nvgpu-brokerd | tr '\n' ' ')) — DO NOT unplug eGPU"
+    local vm_p b_p
+    vm_p="$(pgrep -x nv-vm 2>/dev/null | tr '\n' ' ' || true)"
+    b_p="$(pgrep -x nvgpu-brokerd 2>/dev/null | tr '\n' ' ' || true)"
+    if [[ -n "$vm_p" ]]; then
+        echo "Linux VM (nv-vm):       RUNNING (pid ${vm_p% }) — DO NOT unplug eGPU"
     else
-        echo "Broker: STOPPED (safe to unplug eGPU)"
+        echo "Linux VM (nv-vm):       STOPPED"
+    fi
+    if [[ -n "$b_p" ]]; then
+        echo "Native (nvgpu-brokerd): RUNNING (pid ${b_p% }) — DO NOT unplug eGPU"
+    else
+        echo "Native (nvgpu-brokerd): STOPPED"
+    fi
+    if [[ -z "$vm_p" && -z "$b_p" ]]; then
+        echo "Safe to sleep or unplug eGPU."
     fi
     if [[ -x "$NVGPU_BIN/nvgpu-ctl" ]]; then
         "$NVGPU_BIN/nvgpu-ctl" info || true
@@ -119,7 +377,7 @@ cmd_status() {
 }
 
 cmd_setup() {
-    python3 "$NVGPU_SHARE/nvgpu_firmware.py" --out "$NVGPU_FW_DIR" "$@"
+    python3 "$NVGPU_SHARE/nvgpu_firmware.py" --out "$NVGPU_FW_DIR" --vm-dir "$NVGPU_VM_DIR" "$@"
     echo ""
     cmd_doctor || true
 }
@@ -131,44 +389,81 @@ cmd_run() {
     fi
 
     export NVGPU_FW_DIR
+    export NVGPU_VM_DIR
     export NVGPU_BROKER_BIN="$NVGPU_BIN/nvgpu-brokerd"
     export NVGPU_BROKER_SOCK
     export NVGPU_SHADERD_BIN="$NVGPU_BIN/nvk-shaderd"
     export NVK_SHADERD_SOCK="${NVK_SHADERD_SOCK:-/tmp/nvk_shaderd.sock}"
-    export NVGPU_VKD_BIN="$NVGPU_BIN/nvk-vkd"
-    export NVGPU_VKD_MOCK_LIB="$NVGPU_LIB/libvulkan_mock_arm64.dylib"
-    export NVK_VKD_VKD3D_SHADER_LIB="$NVGPU_LIB/libvkd3d_shader_arm64.dylib"
-    export VK_ICD_FILENAMES="$NVGPU_ICD"
-    export VK_DRIVER_FILES="$NVGPU_ICD"
-    export VK_LOADER_DRIVERS_SELECT="*nouveau*"
-    export MESA_DISK_CACHE_DATABASE="${MESA_DISK_CACHE_DATABASE:-1}"
-    export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-4G}"
+    export NV_VM_BIN="${NV_VM_BIN:-$NVGPU_BIN/nv-vm}"
+    export NV_VM_KERNEL="${NV_VM_KERNEL:-$NVGPU_VM_DIR/Image}"
+    export NV_VM_DTB="${NV_VM_DTB:-$NVGPU_VM_DIR/nv_vm_vkd.dtb}"
+    export NV_VM_INITRD="${NV_VM_INITRD:-$NVGPU_VM_DIR/initrd_vkd.cpio}"
+    export NV_VM_LOG="${NV_VM_LOG:-/tmp/nvvm_vkd.log}"
+    export NVK_VKD_SOCK
 
     local mode="$1"
     if [[ "$mode" == "--" ]]; then
         shift
         export NVGPU_SESSION_MODE="native"
+        export VK_ICD_FILENAMES="$NVGPU_ICD"
+        export VK_DRIVER_FILES="$NVGPU_ICD"
+        export VK_LOADER_DRIVERS_SELECT="*nouveau*"
+        export MESA_DISK_CACHE_DATABASE="${MESA_DISK_CACHE_DATABASE:-1}"
+        export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-4G}"
         export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
         exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$@"
     fi
 
-    # Wine / Sikarugir mode
-    local app="${SIKARUGIR_APP:-$HOME/Applications/Sikarugir/Steam.app}"
-    local wine_dir="$app/Contents/SharedSupport/wine"
-    local wine_bin="${NVGPU_WINE_BIN:-$wine_dir/bin/wine}"
-    local wineserver_bin="${NVGPU_WINESERVER_BIN:-$wine_dir/bin/wineserver}"
-    local prefix="${WINEPREFIX:-$app/Contents/SharedSupport/prefix}"
-    local fw="$app/Contents/Frameworks"
-    local dll_root="$NVGPU_HOME/wine-dlls"
+    if [[ "$mode" != "--steam" && "$mode" != "--steam-app" && "$mode" != "--wine" ]]; then
+        export NVGPU_SESSION_MODE="native"
+        export VK_ICD_FILENAMES="$NVGPU_ICD"
+        export VK_DRIVER_FILES="$NVGPU_ICD"
+        export VK_LOADER_DRIVERS_SELECT="*nouveau*"
+        export MESA_DISK_CACHE_DATABASE="${MESA_DISK_CACHE_DATABASE:-1}"
+        export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-4G}"
+        export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$@"
+    fi
 
-    if [[ ! -x "$wine_bin" ]]; then
-        echo "[nvgpu] Wine not found at $wine_bin" >&2
-        echo "[nvgpu] Install Sikarugir Steam.app or set SIKARUGIR_APP / NVGPU_WINE_BIN." >&2
+    # Wine / Sikarugir mode -> nvidia-linux-d3d12 (nv-vm)
+    local req_steam=1
+    [[ "$mode" == "--wine" ]] && req_steam=0
+
+    local app="" wine_dir="" wine_bin="" wineserver_bin="" prefix="" fw="" steam_exe=""
+    if auto_detect_steam_wrapper "$req_steam"; then
+        app="$WRAP_APP"
+        wine_dir="$WRAP_WINE_DIR"
+        wine_bin="${NVGPU_WINE_BIN:-$WRAP_WINE_BIN}"
+        wineserver_bin="${NVGPU_WINESERVER_BIN:-$WRAP_WINESERVER_BIN}"
+        prefix="${WINEPREFIX:-$WRAP_PREFIX}"
+        steam_exe="$WRAP_STEAM_EXE"
+        fw="$app/Contents/Frameworks"
+    elif [[ -n "${NVGPU_WINE_BIN:-}" && -x "${NVGPU_WINE_BIN:-}" ]]; then
+        wine_bin="$NVGPU_WINE_BIN"
+        wine_dir="$(cd "$(dirname "$wine_bin")/.." && pwd)"
+        wineserver_bin="${NVGPU_WINESERVER_BIN:-$wine_dir/bin/wineserver}"
+        prefix="${WINEPREFIX:-}"
+        steam_exe="${prefix:+$prefix/drive_c/Program Files (x86)/Steam/steam.exe}"
+    else
+        echo "[nvgpu] No Windows Wine Steam wrapper found." >&2
+        echo "[nvgpu] Install Sikarugir/Kegworks Steam.app, or choose one in NVGPU Monitor -> Steam Installation." >&2
         exit 1
     fi
 
+    if [[ ! -x "$wine_bin" ]]; then
+        echo "[nvgpu] Wine executable not found at $wine_bin" >&2
+        exit 1
+    fi
+    if [[ "$req_steam" == "1" && ( -z "$steam_exe" || ! -f "$steam_exe" ) ]]; then
+        echo "[nvgpu] Windows steam.exe not found inside $prefix" >&2
+        exit 1
+    fi
+
+    local dll_root="$NVGPU_HOME/wine-dlls"
     export NVGPU_SESSION_MODE="wine"
+    export NVK_BACKEND="nvidia-linux-d3d12"
     export NVGPU_DLL_ROOT="$dll_root"
+    export NVGPU_HAGS_LIB="$NVGPU_LIB/libwine_hags_shim.dylib"
     export WINESERVER_BIN="$wineserver_bin"
     export SikarugirAppWine11=1
     export WINEPREFIX="$prefix"
@@ -180,31 +475,26 @@ cmd_run() {
     export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-none}"
     export ROSETTA_ADVERTISE_AVX=1
 
+    export VK_ICD_FILENAMES="$NVGPU_THUNK_ICD"
+    export VK_DRIVER_FILES="$NVGPU_THUNK_ICD"
+    export VK_LOADER_DRIVERS_SELECT="*nouveau*"
+
     export WINEDLLPATH_DXVK="$dll_root"
     export WINEDLLPATH_PREPEND="$dll_root"
     export WINEDLLPATH="$dll_root:$wine_dir/lib/wine"
     local win_dll_x64="Z:${dll_root//\//\\}\\x86_64-windows"
     export WINEPATH="${WINEPATH:+${WINEPATH};}${win_dll_x64}"
-    local nv_ov="nvcuda=b"
-    if [[ -f "$dll_root/x86_64-windows/vkd3d_arm64_bridge.dll" ]]; then
-        nv_ov="${nv_ov};vkd3d_arm64_bridge=b"
-    fi
-    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}${nv_ov}"
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}nvcuda=b"
 
     local cache_base="${XDG_CACHE_HOME:-$HOME/.cache}/nvgpu"
-    export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$cache_base/vkd3d-cache}"
     export DXVK_STATE_CACHE_PATH="${DXVK_STATE_CACHE_PATH:-$cache_base/dxvk-cache}"
-    mkdir -p "$VKD3D_SHADER_CACHE_PATH" "$DXVK_STATE_CACHE_PATH"
+    mkdir -p "$DXVK_STATE_CACHE_PATH"
 
     export DXVK_ENABLE_NVAPI="${DXVK_ENABLE_NVAPI:-1}"
     export DXVK_NVAPI_ALLOW_OTHER_DRIVERS="${DXVK_NVAPI_ALLOW_OTHER_DRIVERS:-1}"
-    export DXVK_NVAPI_GPU_ARCH="${DXVK_NVAPI_GPU_ARCH:-AD100}"
-    export DXVK_NVAPI_DRIVER_VERSION="${DXVK_NVAPI_DRIVER_VERSION:-57283}"
-    export NVK_EXPERIMENTAL="${NVK_EXPERIMENTAL:-dlss,dlss_backwards_compat}"
-    export NVK_CUBIN_CACHE_DIR="${NVK_CUBIN_CACHE_DIR:-$HOME/.cache/mesa_shader_cache}"
-    if [[ -x "$NVGPU_BIN/nvk-ptxjit" ]]; then
-        export NVK_PTXJIT_CMD="${NVK_PTXJIT_CMD:-$NVGPU_BIN/nvk-ptxjit}"
-    fi
+    export DXVK_NVAPI_GPU_ARCH="${DXVK_NVAPI_GPU_ARCH:-GB200}"
+    export DXVK_NVAPI_D3D12_NV_SHADER_EXTN="${DXVK_NVAPI_D3D12_NV_SHADER_EXTN:-1}"
+
     if [[ ",${VKD3D_CONFIG:-}," != *",no_gpu_upload_heap,"* && ",${VKD3D_CONFIG:-}," != *",gpu_upload_heap,"* ]]; then
         export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}no_gpu_upload_heap"
     fi
@@ -213,7 +503,6 @@ cmd_run() {
     fi
     export DYLD_FALLBACK_LIBRARY_PATH="${fw:+$fw:}$wine_dir/lib:$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
 
-    local steam_exe="$prefix/drive_c/Program Files (x86)/Steam/steam.exe"
     local steam_flags=()
     if [[ "${STEAM_ENABLE_GPU:-0}" != "1" ]]; then
         steam_flags+=(-cef-disable-gpu)
@@ -231,24 +520,26 @@ cmd_run() {
         local appid="$1"
         shift
         exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$steam_exe" -silent "${steam_flags[@]}" -applaunch "$appid" "$@"
-    elif [[ "$mode" == "--wine" ]]; then
+    else
         shift
         exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$@"
-    else
-        # Convenience: treat unknown first arg without '--' as native command
-        export NVGPU_SESSION_MODE="native"
-        export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
-        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$@"
     fi
 }
 
 cmd_uninstall() {
+    local from_gui=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --from-gui) from_gui=1; shift ;;
+            *) echo "Unknown uninstall option: $1" >&2; exit 2 ;;
+        esac
+    done
     if [[ "$(id -u)" -ne 0 ]]; then
         echo "Please run uninstall with sudo: sudo nvgpu uninstall" >&2
         exit 1
     fi
-    if pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
-        echo "Refusing to uninstall while nvgpu-brokerd is active." >&2
+    if pgrep -x nv-vm >/dev/null 2>&1 || pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
+        echo "Refusing to uninstall while nv-vm or nvgpu-brokerd is active." >&2
         echo "Stop all running GPU apps/sessions cleanly first (never use kill -9)." >&2
         exit 1
     fi
@@ -258,8 +549,10 @@ cmd_uninstall() {
     rm -rf "$NVGPU_KEXT"
     echo "Rebuilding Auxiliary Kernel Collection..."
     kmutil rebuild || true
-    echo "Stopping NVGPU Monitor menu-bar app (if running)..."
-    pkill -x "NVGPU Monitor" 2>/dev/null || true
+    if [[ "$from_gui" != "1" ]]; then
+        echo "Stopping NVGPU Monitor menu-bar app (if running)..."
+        pkill -x "NVGPU Monitor" 2>/dev/null || true
+    fi
     echo "Removing runtime files..."
     rm -rf "$NVGPU_HOME"
     rm -rf "/Applications/NVGPU Monitor.app"
@@ -271,11 +564,12 @@ cmd_uninstall() {
 }
 
 case "${1:-}" in
-    doctor)    shift; cmd_doctor "$@" ;;
-    status)    shift; cmd_status "$@" ;;
-    setup)     shift; cmd_setup "$@" ;;
-    run)       shift; cmd_run "$@" ;;
-    uninstall) shift; cmd_uninstall "$@" ;;
+    doctor)       shift; cmd_doctor "$@" ;;
+    detect-steam) shift; cmd_detect_steam "$@" ;;
+    status)       shift; cmd_status "$@" ;;
+    setup)        shift; cmd_setup "$@" ;;
+    run)          shift; cmd_run "$@" ;;
+    uninstall)    shift; cmd_uninstall "$@" ;;
     -h|--help|"") usage ;;
     *)
         echo "Unknown command: $1" >&2

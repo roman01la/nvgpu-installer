@@ -19,6 +19,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -265,16 +266,123 @@ def find_run_payload_offset(run_path: Path) -> tuple[int, bytes]:
     return offset, magic
 
 
-def extract_gsp_from_run(run_path: Path, fw_dir: Path) -> None:
+def _pad4(n: int) -> int:
+    return (4 - (n % 4)) % 4
+
+
+class _CpioWriter:
+    def __init__(self, out_path: Path):
+        self.f = out_path.open("wb")
+        self.ino = 100000
+        self.seen: set[str] = set()
+
+    def _entry(self, name: str, mode: int, data: bytes = b""):
+        name = name.lstrip("/")
+        if not name or name in self.seen:
+            return
+        self.seen.add(name)
+        name_b = name.encode("utf-8") + b"\x00"
+        nlink = 2 if stat.S_ISDIR(mode) else 1
+        hdr = (
+            f"070701{self.ino:08x}{mode:08x}{0:08x}{0:08x}{nlink:08x}{0:08x}"
+            f"{len(data):08x}{0:08x}{0:08x}{0:08x}{0:08x}{len(name_b):08x}{0:08x}"
+        ).encode("ascii")
+        self.ino += 1
+        self.f.write(hdr)
+        self.f.write(name_b)
+        self.f.write(b"\x00" * _pad4(len(hdr) + len(name_b)))
+        if data:
+            self.f.write(data)
+            self.f.write(b"\x00" * _pad4(len(data)))
+
+    def ensure_dirs(self, path: str):
+        cur = ""
+        for p in path.strip("/").split("/"):
+            if not p:
+                continue
+            cur = f"{cur}/{p}" if cur else p
+            self._entry(cur, stat.S_IFDIR | 0o755)
+
+    def add_file(self, path: str, data: bytes, mode: int = 0o644):
+        parent = str(Path(path).parent)
+        if parent not in (".", "/"):
+            self.ensure_dirs(parent)
+        self._entry(path, stat.S_IFREG | mode, data)
+
+    def add_symlink(self, path: str, target: str):
+        parent = str(Path(path).parent)
+        if parent not in (".", "/"):
+            self.ensure_dirs(parent)
+        self._entry(path, stat.S_IFLNK | 0o777, target.encode("utf-8"))
+
+    def finish(self):
+        self._entry("TRAILER!!!", 0)
+        self.f.close()
+
+
+def _zstd_compress_file(src_path: Path, dst_path: Path, level: int = 1) -> None:
+    zstd_lib = find_zstd_lib()
+    if zstd_lib is not None:
+        lib = ctypes.CDLL(str(zstd_lib))
+        lib.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_compressBound.restype = ctypes.c_size_t
+        lib.ZSTD_compress.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+        ]
+        lib.ZSTD_compress.restype = ctypes.c_size_t
+        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_isError.restype = ctypes.c_uint
+        lib.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_getErrorName.restype = ctypes.c_char_p
+
+        raw = src_path.read_bytes()
+        bound = lib.ZSTD_compressBound(len(raw))
+        out_buf = ctypes.create_string_buffer(bound)
+        csize = lib.ZSTD_compress(out_buf, bound, raw, len(raw), level)
+        if lib.ZSTD_isError(csize):
+            raise RuntimeError(f"ZSTD_compress failed: {lib.ZSTD_getErrorName(csize).decode(errors='replace')}")
+        dst_path.write_bytes(out_buf.raw[:csize])
+        return
+    if shutil.which("zstd"):
+        subprocess.run(["zstd", f"-{level}", "-f", "-q", str(src_path), "-o", str(dst_path)], check=True)
+        return
+    raise RuntimeError("Neither bundled libzstd.1.dylib nor zstd CLI was found for VM overlay compression")
+
+
+def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = None, nv_ver: str = DEFAULT_NV_VER) -> None:
     offset, magic = find_run_payload_offset(run_path)
+    base_initrd = (vm_dir / "initrd_base.cpio.zst") if vm_dir is not None else None
+    build_vm_overlay = bool(base_initrd is not None and base_initrd.is_file())
     targets = {"firmware/gsp_ga10x.bin": "gsp_ga10x.bin", "firmware/ucodes_ga10x.bin": "ucodes_ga10x.bin"}
+    vm_lib_names = {
+        f"libGLX_nvidia.so.{nv_ver}",
+        f"libEGL_nvidia.so.{nv_ver}",
+        f"libEGL.so.{nv_ver}",
+        f"libcuda.so.{nv_ver}",
+        f"libnvidia-eglcore.so.{nv_ver}",
+        f"libnvidia-glcore.so.{nv_ver}",
+        f"libnvidia-glsi.so.{nv_ver}",
+        f"libnvidia-glvkspirv.so.{nv_ver}",
+        f"libnvidia-gpucomp.so.{nv_ver}",
+        f"libnvidia-ml.so.{nv_ver}",
+        f"libnvidia-ptxjitcompiler.so.{nv_ver}",
+        f"libnvidia-rmapi-tegra.so.{nv_ver}",
+        f"libnvidia-rtcore.so.{nv_ver}",
+        f"libnvidia-tls.so.{nv_ver}",
+    }
     extracted: set[str] = set()
+    vm_extracted: dict[str, bytes] = {}
+    vm_json_extracted: dict[str, bytes] = {}
 
     def _pull_tar_stream(stream_obj) -> None:
         with tarfile.open(fileobj=stream_obj, mode="r|*") as tf:
             for member in tf:
+                if not member.isfile():
+                    continue
                 norm = member.name.lstrip("./")
-                if norm in targets and member.isfile():
+                base = Path(norm).name
+                if norm in targets:
                     out_name = targets[norm]
                     src = tf.extractfile(member)
                     if src is None:
@@ -284,10 +392,19 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path) -> None:
                         shutil.copyfileobj(src, out_f, length=512 * 1024)
                     print(f"[nvgpu-fw]   wrote {out_name:24s} ({dst.stat().st_size:,} bytes)")
                     extracted.add(out_name)
-                    if len(extracted) == len(targets):
+                    if not build_vm_overlay and len(extracted) == len(targets):
                         break
+                elif build_vm_overlay and base in vm_lib_names and base not in vm_extracted:
+                    # Skip 32-bit/compat dirs if any; NVIDIA ARM64 .run stores libs at top level or lib/
+                    src = tf.extractfile(member)
+                    if src is not None:
+                        vm_extracted[base] = src.read()
+                elif build_vm_overlay and base in ("10_nvidia.json", "nvidia_icd.json") and base not in vm_json_extracted:
+                    src = tf.extractfile(member)
+                    if src is not None:
+                        vm_json_extracted[base] = src.read()
 
-    print(f"[nvgpu-fw] Extracting GSP blobs from {run_path.name} (offset={offset}, magic={magic.hex()})...", flush=True)
+    print(f"[nvgpu-fw] Extracting GSP blobs{' + VM overlay' if build_vm_overlay else ''} from {run_path.name} (offset={offset}, magic={magic.hex()})...", flush=True)
     if magic[:4] == b"\x28\xb5\x2f\xfd":
         zstd_lib = find_zstd_lib()
         if zstd_lib is not None:
@@ -329,6 +446,47 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path) -> None:
     if missing:
         raise RuntimeError(f"Could not find {sorted(missing)} inside {run_path}")
 
+    if build_vm_overlay and base_initrd is not None and vm_dir is not None:
+        with tempfile.TemporaryDirectory(prefix="nvgpu_vm_ov_") as ov_tmp_s:
+            ov_tmp = Path(ov_tmp_s)
+            ov_cpio = ov_tmp / "overlay.cpio"
+            ov_zst = ov_tmp / "overlay.cpio.zst"
+            cw = _CpioWriter(ov_cpio)
+            for lib_name in sorted(vm_extracted):
+                cw.add_file(f"usr/lib/aarch64-linux-gnu/{lib_name}", vm_extracted[lib_name], 0o755)
+            # Standard SONAME symlinks expected by nvidia-vkd / dynamic loader
+            if f"libGLX_nvidia.so.{nv_ver}" in vm_extracted:
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libGLX_nvidia.so.0", f"libGLX_nvidia.so.{nv_ver}")
+            if f"libEGL_nvidia.so.{nv_ver}" in vm_extracted:
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libEGL_nvidia.so.0", f"libEGL_nvidia.so.{nv_ver}")
+            if f"libcuda.so.{nv_ver}" in vm_extracted:
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libcuda.so.1", f"libcuda.so.{nv_ver}")
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libcuda.so", "libcuda.so.1")
+            if f"libnvidia-ptxjitcompiler.so.{nv_ver}" in vm_extracted:
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ptxjitcompiler.so.1", f"libnvidia-ptxjitcompiler.so.{nv_ver}")
+            if f"libnvidia-ml.so.{nv_ver}" in vm_extracted:
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1", f"libnvidia-ml.so.{nv_ver}")
+            if "10_nvidia.json" in vm_json_extracted:
+                cw.add_file("usr/share/glvnd/egl_vendor.d/10_nvidia.json", vm_json_extracted["10_nvidia.json"], 0o644)
+            for fw_name in ("gsp_ga10x.bin", "ucodes_ga10x.bin"):
+                cw.add_file(f"lib/firmware/nvidia/{nv_ver}/{fw_name}", (fw_dir / fw_name).read_bytes(), 0o644)
+            cw.finish()
+            _zstd_compress_file(ov_cpio, ov_zst, level=1)
+
+            out_initrd = vm_dir / "initrd_vkd.cpio"
+            out_tmp = vm_dir / ".initrd_vkd.cpio.tmp"
+            with out_tmp.open("wb") as out_f:
+                with base_initrd.open("rb") as bf:
+                    shutil.copyfileobj(bf, out_f, length=1024 * 1024)
+                with ov_zst.open("rb") as of:
+                    shutil.copyfileobj(of, out_f, length=1024 * 1024)
+            os.chmod(out_tmp, 0o644)
+            out_tmp.replace(out_initrd)
+            print(
+                f"[nvgpu-fw]   wrote initrd_vkd.cpio          ({out_initrd.stat().st_size:,} bytes, "
+                f"{len(vm_extracted)} NVIDIA ARM64 libs + GSP overlay)"
+            )
+
 
 def verify_firmware_dir(fw_dir: Path) -> list[str]:
     missing = []
@@ -343,6 +501,8 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Fetch and extract NVIDIA Blackwell GSP firmware for NVGPU on macOS.")
     ap.add_argument("--out", type=Path, default=Path(os.environ.get("NVGPU_FW_DIR", str(DEFAULT_FW_DIR))),
                     help=f"Output firmware directory (default: {DEFAULT_FW_DIR})")
+    ap.add_argument("--vm-dir", type=Path, default=None,
+                    help="Linux VM directory containing initrd_base.cpio.zst (default: <out>/../vm)")
     ap.add_argument("--version", default=DEFAULT_NV_VER,
                     help=f"NVIDIA driver / open-gpu-kernel-modules version (default: {DEFAULT_NV_VER})")
     ap.add_argument("--driver-run", type=Path, default=None,
@@ -396,7 +556,8 @@ def main(argv: list[str]) -> int:
                     if args.driver_url or alt_url == url:
                         raise
                     download_file(alt_url, run_path, run_name)
-            extract_gsp_from_run(run_path, fw_dir)
+            vm_dir = args.vm_dir if args.vm_dir is not None else (fw_dir.parent / "vm")
+            extract_gsp_from_run(run_path, fw_dir, vm_dir=vm_dir, nv_ver=args.version)
 
     missing = verify_firmware_dir(fw_dir)
     if missing:

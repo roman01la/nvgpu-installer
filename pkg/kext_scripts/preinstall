@@ -19,9 +19,9 @@ if [ "${NVGPU_ALLOW_UNSUPPORTED_OS:-0}" != "1" ]; then
     fi
 fi
 
-# 3. Refuse if nvgpu-brokerd is actively running
-if pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
-    echo "nvgpu-brokerd is currently running. Stop all eGPU sessions cleanly (never kill -9) before upgrading." >&2
+# 3. Refuse if nv-vm or nvgpu-brokerd is actively running
+if pgrep -x nv-vm >/dev/null 2>&1 || pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
+    echo "nv-vm or nvgpu-brokerd is currently running. Stop all eGPU sessions cleanly (never kill -9) before upgrading." >&2
     exit 1
 fi
 

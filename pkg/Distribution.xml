@@ -42,8 +42,8 @@
     </choice>
 
     <choice id="choice_runtime"
-            title="NVGPU Vulkan / Compute Runtime &amp; CLI"
-            description="Installs self-contained Universal Mesa NVK Vulkan ICD, GSP-RM compute runtime, nvgpu-brokerd, nvk-shaderd, and the /usr/local/bin/nvgpu CLI (zero Homebrew dependencies)."
+            title="NVGPU Linux VM, Vulkan/Compute Runtime &amp; CLI"
+            description="Installs the Hypervisor.framework ARM64 Linux micro-VM (nv-vm + VKD3D-Proton 3.2 server), Universal Mesa NVK ICD, GSP-RM compute broker, and /usr/local/bin/nvgpu CLI (zero Homebrew dependencies)."
             start_selected="true"
             enabled="false">
         <pkg-ref id="com.local.nvgpu.runtime"/>
@@ -51,19 +51,19 @@
 
     <choice id="choice_menubar"
             title="NVGPU Monitor Menu-Bar App (Recommended)"
-            description="Installs /Applications/NVGPU Monitor.app — shows live Safe-to-Unplug status and automatically halts GSP-RM safely before macOS sleeps."
+            description="Installs /Applications/NVGPU Monitor.app — live eGPU status, IOKit sleep protection for nv-vm and nvgpu-brokerd, and live toggles for MetalFX Upscaling, Laptop Frame Generation, and the HUD overlay."
             start_selected="true">
         <pkg-ref id="com.local.nvgpu.menubar"/>
     </choice>
 
     <choice id="choice_wine"
-            title="Windows Gaming Layer (DXVK + VKD3D-Proton + NVAPI)"
-            description="Installs open-source DirectX 8–12, DXVK-NVAPI, CUDA shim, and arm64 DXIL offload libraries for running Steam/Wine games via 'nvgpu run --steam'."
+            title="Windows Gaming Layer (d3d12-vm-proxy + DXVK + NVAPI + NGX)"
+            description="Installs d3d12-vm-proxy (with automatic MetalFX SpatialScaler, Apple Silicon 2× Frame Generation, and NV_HUD), DXVK 3.2.1, DXVK-NVAPI, open-source nvngx loader, HAGS shim, and nvcuda shim for 'nvgpu run --steam'."
             start_selected="true">
         <pkg-ref id="com.local.nvgpu.wine"/>
     </choice>
 
-    <pkg-ref id="com.local.nvgpu.kext" version="1.2.4" onConclusion="RequireRestart">nvgpu-kext.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.kext" version="1.2.4">nvgpu-kext.pkg</pkg-ref>
     <pkg-ref id="com.local.nvgpu.runtime" version="1.2.4">nvgpu-runtime.pkg</pkg-ref>
     <pkg-ref id="com.local.nvgpu.menubar" version="1.2.4">nvgpu-menubar.pkg</pkg-ref>
     <pkg-ref id="com.local.nvgpu.wine" version="1.2.4">nvgpu-wine.pkg</pkg-ref>

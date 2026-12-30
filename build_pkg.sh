@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # Build a self-contained, zero-Homebrew macOS .pkg installer for NVGPU (RTX 50-Series Blackwell eGPU).
-# Reads compiled artifacts strictly read-only from nvgpu-apple-kext, mesa-nvk-macos, and win-stack.
+# Reads compiled artifacts strictly read-only from nvgpu-apple-kext, nvidia-linux-icd, mesa-nvk-macos, and win-stack.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRATCH_DIR="$(cd "$ROOT/.." && pwd)"
 
 NVGPU_REPO="${NVGPU_REPO:-$SCRATCH_DIR/nvgpu-apple-kext}"
+NVLINUX_REPO="${NVLINUX_REPO:-$SCRATCH_DIR/nvidia-linux-icd}"
 MESA_REPO="${MESA_REPO:-$SCRATCH_DIR/mesa-nvk-macos}"
 WINSTACK_REPO="${WINSTACK_REPO:-$SCRATCH_DIR/win-stack}"
 
 VERSION="${NVGPU_PKG_VERSION:-1.2.4}"
 OUT_DIR="$ROOT/dist"
-OUT_PKG="$OUT_DIR/NVGPU-macOS-${VERSION}-macOS15-arm64.pkg"
 
 INCLUDE_PROPRIETARY=0
 for arg in "$@"; do
@@ -29,6 +29,12 @@ for arg in "$@"; do
     esac
 done
 
+if [[ "$INCLUDE_PROPRIETARY" == "1" ]]; then
+    OUT_PKG="$OUT_DIR/NVGPU-macOS-${VERSION}-macOS15-arm64-full.pkg"
+else
+    OUT_PKG="$OUT_DIR/NVGPU-macOS-${VERSION}-macOS15-arm64.pkg"
+fi
+
 # Verify all required source artifacts exist before staging
 KEXT_SRC="$NVGPU_REPO/build/NVGPUDirect.kext"
 LIBNVGPUDIRECT="$NVGPU_REPO/build/libnvgpudirect.dylib"
@@ -37,29 +43,51 @@ LIBNVGPU_COMPUTE="$NVGPU_REPO/compute/build/libnvgpu_compute.dylib"
 BROKERD="$NVGPU_REPO/compute/build/nvgpu-brokerd"
 LIBVULKAN_NVK="$MESA_REPO/build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib"
 SHADERD="$MESA_REPO/build-macos/src/nouveau/vulkan/nvk-shaderd"
+
+NV_VM_BIN="$NVLINUX_REPO/build/nv-vm"
+NVIDIA_VKD_BIN="$NVLINUX_REPO/build/nvidia-vkd"
+NV_VM_DTB="$NVLINUX_REPO/build/nv_vm_vkd.dtb"
+NV_VM_KERNEL="$NVLINUX_REPO/linux-guest/kernel/Image"
+NV_VM_ROOTFS="$NVLINUX_REPO/linux-guest/rootfs"
+NV_VM_MODULES="$NVLINUX_REPO/linux-guest/modules"
+
+DLL_SRC="$WINSTACK_REPO/d3d12-vm-dlls"
+THUNK_DYLIB="$WINSTACK_REPO/vk-arm64-thunk/build/libvulkan_nouveau_thunk.dylib"
+HAGS_DYLIB="$WINSTACK_REPO/hags-shim/build/libwine_hags_shim.dylib"
+
 ZSTD_ARM64="${ZSTD_ARM64:-/opt/homebrew/opt/zstd/lib/libzstd.1.dylib}"
 ZSTD_X64="${ZSTD_X64:-/usr/local/opt/zstd/lib/libzstd.1.dylib}"
 SPIRV_ARM64="${SPIRV_ARM64:-/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dylib}"
 
-for req in "$LIBNVGPUDIRECT" "$NVGPU_CTL" "$LIBNVGPU_COMPUTE" "$BROKERD" "$LIBVULKAN_NVK" "$SHADERD" "$ZSTD_ARM64" "$ZSTD_X64" "$SPIRV_ARM64"; do
+for req in \
+    "$LIBNVGPUDIRECT" "$NVGPU_CTL" "$LIBNVGPU_COMPUTE" "$BROKERD" \
+    "$LIBVULKAN_NVK" "$SHADERD" \
+    "$NV_VM_BIN" "$NVIDIA_VKD_BIN" "$NV_VM_DTB" "$NV_VM_KERNEL" \
+    "$THUNK_DYLIB" "$HAGS_DYLIB" \
+    "$ZSTD_ARM64" "$ZSTD_X64" "$SPIRV_ARM64"; do
     if [[ ! -f "$req" ]]; then
         echo "ERROR: Missing required build artifact: $req" >&2
         exit 1
     fi
 done
-if [[ ! -d "$KEXT_SRC" ]]; then
-    echo "ERROR: Missing NVGPUDirect.kext at $KEXT_SRC" >&2
-    exit 1
-fi
+for req_dir in "$KEXT_SRC" "$NV_VM_ROOTFS" "$NV_VM_MODULES" "$DLL_SRC"; do
+    if [[ ! -d "$req_dir" ]]; then
+        echo "ERROR: Missing required directory: $req_dir" >&2
+        exit 1
+    fi
+done
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/nvgpu_pkg_stage.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
-echo "==> Staging NVGPU macOS Installer v${VERSION} in $STAGE"
+PKG_FLAVOR="clean"
+[[ "$INCLUDE_PROPRIETARY" == "1" ]] && PKG_FLAVOR="local-full"
+echo "==> Staging NVGPU macOS Installer v${VERSION} (${PKG_FLAVOR}) -> $OUT_PKG"
 mkdir -p "$OUT_DIR" \
     "$STAGE/kext_root/Library/Extensions" \
     "$STAGE/runtime_root/Library/Application Support/NVGPU/bin" \
     "$STAGE/runtime_root/Library/Application Support/NVGPU/lib" \
+    "$STAGE/runtime_root/Library/Application Support/NVGPU/vm" \
     "$STAGE/runtime_root/Library/Application Support/NVGPU/firmware" \
     "$STAGE/runtime_root/Library/Application Support/NVGPU/share" \
     "$STAGE/runtime_root/usr/local/bin" \
@@ -68,33 +96,30 @@ mkdir -p "$OUT_DIR" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/x86_64-windows" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/i386-windows" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/x86_64-unix" \
-    "$STAGE/wine_root/Library/Application Support/NVGPU/bin" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/lib" \
+    "$STAGE/wine_root/Library/Application Support/NVGPU/share" \
     "$STAGE/components" \
     "$STAGE/kext_scripts" \
-    "$STAGE/runtime_scripts"
+    "$STAGE/runtime_scripts" \
+    "$STAGE/menubar_scripts"
 
 # 1. Stage NVGPUDirect.kext (copy-only; patch staged Info.plist with RTX 50-series desktop PCI IDs)
 echo "==> Staging NVGPUDirect.kext (RTX 50-series Blackwell PCI match table)"
 cp -R "$KEXT_SRC" "$STAGE/kext_root/Library/Extensions/NVGPUDirect.kext"
 STAGED_KEXT="$STAGE/kext_root/Library/Extensions/NVGPUDirect.kext"
 STAGED_PLIST="$STAGED_KEXT/Contents/Info.plist"
-# Desktop Blackwell RTX 50-series:
-#   0x2b85 RTX 5090 (GB202), 0x2b87 RTX 5090 D (GB202),
-#   0x2c02 RTX 5080 (GB203), 0x2c05 RTX 5070 Ti (GB203),
-#   0x2f04 RTX 5070 (GB205, silicon-verified),
-#   0x2d04 RTX 5060 Ti (GB206), 0x2d05 RTX 5060 (GB206)
 /usr/libexec/PlistBuddy -c \
     "Set :IOKitPersonalities:NVGPUDirect_RTX5070:IOPCIPrimaryMatch '0x2b8510de 0x2b8710de 0x2c0210de 0x2c0510de 0x2f0410de 0x2d0410de 0x2d0510de'" \
     "$STAGED_PLIST"
 codesign -f -s - "$STAGED_KEXT"
 
-# 2. Stage Runtime binaries, Universal libraries, vendored Homebrew dylibs, ICD, and CLI
-echo "==> Staging Universal NVK + GSP-RM Runtime & vendoring libzstd / libSPIRV-Tools"
+# 2. Stage Runtime binaries, Universal libraries, Linux VM (nv-vm), CLI, and vendored deps
+echo "==> Staging Universal NVK + GSP-RM + ARM64 Linux VM (nv-vm) Runtime"
 RT_HOME="$STAGE/runtime_root/Library/Application Support/NVGPU"
 cp "$BROKERD" "$RT_HOME/bin/nvgpu-brokerd"
 cp "$NVGPU_CTL" "$RT_HOME/bin/nvgpu-ctl"
 cp "$SHADERD" "$RT_HOME/bin/nvk-shaderd"
+cp "$NV_VM_BIN" "$RT_HOME/bin/nv-vm"
 cp "$LIBNVGPUDIRECT" "$RT_HOME/lib/libnvgpudirect.dylib"
 cp "$LIBNVGPU_COMPUTE" "$RT_HOME/lib/libnvgpu_compute.dylib"
 cp "$LIBVULKAN_NVK" "$RT_HOME/lib/libvulkan_nouveau.dylib"
@@ -112,7 +137,6 @@ install_name_tool -id "@rpath/libnvgpudirect.dylib" "$RT_HOME/lib/libnvgpudirect
 install_name_tool -id "@rpath/libnvgpu_compute.dylib" "$RT_HOME/lib/libnvgpu_compute.dylib"
 install_name_tool -id "@rpath/libvulkan_nouveau.dylib" "$RT_HOME/lib/libvulkan_nouveau.dylib"
 
-# Rewrite libvulkan_nouveau.dylib deps (both arm64 + x86_64 slices)
 install_name_tool \
     -change "/opt/homebrew/opt/zstd/lib/libzstd.1.dylib" "@loader_path/libzstd.1.dylib" \
     -change "/usr/local/opt/zstd/lib/libzstd.1.dylib" "@loader_path/libzstd.1.dylib" \
@@ -124,7 +148,6 @@ install_name_tool \
     -change "@rpath/libnvgpudirect.dylib" "@loader_path/libnvgpudirect.dylib" \
     "$RT_HOME/lib/libnvgpu_compute.dylib"
 
-# Rewrite nvk-shaderd & nvgpu-brokerd rpaths
 install_name_tool \
     -change "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dylib" "@executable_path/../lib/libSPIRV-Tools.dylib" \
     "$RT_HOME/bin/nvk-shaderd"
@@ -134,12 +157,95 @@ install_name_tool \
     -change "@rpath/libnvgpudirect.dylib" "@executable_path/../lib/libnvgpudirect.dylib" \
     "$RT_HOME/bin/nvgpu-brokerd"
 
-# Re-sign all modified Mach-O files (required on Apple Silicon after install_name_tool)
-for bin in "$RT_HOME/lib/"*.dylib "$RT_HOME/bin/"*; do
+# Re-sign modified Mach-O files; nv-vm MUST preserve com.apple.security.hypervisor!
+for bin in "$RT_HOME/lib/"*.dylib "$RT_HOME/bin/nvgpu-brokerd" "$RT_HOME/bin/nvgpu-ctl" "$RT_HOME/bin/nvk-shaderd"; do
     codesign -f -s - "$bin"
 done
 
-# Vulkan ICD JSON
+cat > "$STAGE/nv-vm.entitlements" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.hypervisor</key>
+    <true/>
+</dict>
+</plist>
+EOF
+codesign -f -s - --entitlements "$STAGE/nv-vm.entitlements" "$RT_HOME/bin/nv-vm"
+
+# Stage Linux VM kernel, DTB, and open-source initrd_base.cpio.zst (zero proprietary NVIDIA .so / firmware blobs!)
+echo "==> Building open-source VM base initramfs (initrd_base.cpio.zst)"
+cp "$NV_VM_KERNEL" "$RT_HOME/vm/Image"
+cp "$NV_VM_DTB" "$RT_HOME/vm/nv_vm_vkd.dtb"
+python3 - "$NVLINUX_REPO" "$RT_HOME/vm/initrd_base.cpio.zst" <<'PY'
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+
+proj = Path(sys.argv[1])
+out_zst = Path(sys.argv[2])
+raw_cpio = out_zst.with_suffix("")
+
+spec = importlib.util.spec_from_file_location("build_initrd", proj / "vm" / "build_initrd.py")
+bi = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bi)
+
+rootfs = proj / "linux-guest" / "rootfs"
+vendor = proj / "vendor" / "nv620"
+modules = proj / "linux-guest" / "modules"
+guest_vkd = proj / "build" / "nvidia-vkd"
+
+cb = bi.CpioBuilder(raw_cpio)
+for d in ("bin", "sbin", "dev", "proc", "sys", "tmp", "lib", "lib/aarch64-linux-gnu",
+          "lib/modules", "lib/modules/deps", "lib/firmware/nvidia/620.85.02",
+          "usr", "usr/bin", "usr/lib", "usr/lib/aarch64-linux-gnu",
+          "usr/share/glvnd/egl_vendor.d", "etc"):
+    cb.add_dir(d)
+
+cb.add_tree(rootfs)
+
+if (rootfs / "bin" / "busybox").exists():
+    cb.add_symlink("bin/sh", "busybox")
+elif (rootfs / "usr" / "bin" / "busybox").exists():
+    cb.add_symlink("bin/busybox", "/usr/bin/busybox")
+    cb.add_symlink("bin/sh", "/usr/bin/busybox")
+
+if (rootfs / "lib" / "aarch64-linux-gnu" / "ld-linux-aarch64.so.1").exists():
+    cb.add_symlink("lib/ld-linux-aarch64.so.1", "aarch64-linux-gnu/ld-linux-aarch64.so.1")
+elif (rootfs / "usr" / "lib" / "aarch64-linux-gnu" / "ld-linux-aarch64.so.1").exists():
+    cb.add_symlink("lib/ld-linux-aarch64.so.1", "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1")
+
+# Include only open-source libglvnd dispatchers (never proprietary libnvidia-* / libcuda / libGLX_nvidia!)
+for oss_so in ("libEGL.so.1.1.0", "libGLdispatch.so.0"):
+    p = vendor / oss_so
+    if p.is_file():
+        cb.add_file(f"usr/lib/aarch64-linux-gnu/{oss_so}", p.read_bytes(), 0o755)
+if (vendor / "libEGL.so.1.1.0").is_file():
+    cb.add_symlink("usr/lib/aarch64-linux-gnu/libEGL.so.1", "libEGL.so.1.1.0")
+
+# Open-source / dual-licensed kernel modules
+for ko in ("nvbridge.ko", "nvidia.ko", "nvidia-uvm.ko"):
+    p = modules / ko
+    if p.is_file():
+        cb.add_file(f"lib/modules/{ko}", p.read_bytes(), 0o644)
+deps_dir = modules / "deps"
+if deps_dir.is_dir():
+    for dep in sorted(deps_dir.glob("*.ko")):
+        cb.add_file(f"lib/modules/deps/{dep.name}", dep.read_bytes(), 0o644)
+
+cb.add_file("bin/nvidia-vkd", guest_vkd.read_bytes(), 0o755)
+cb.add_file("init", bi.INIT_VKD_DAEMON, 0o755)
+cb.finish()
+
+raw_sz = raw_cpio.stat().st_size
+subprocess.run(["zstd", "-1", "-f", "-q", "-T0", str(raw_cpio), "-o", str(out_zst)], check=True)
+raw_cpio.unlink()
+print(f"    wrote initrd_base.cpio.zst ({out_zst.stat().st_size / (1024*1024):.2f} MiB zstd, raw={raw_sz / (1024*1024):.2f} MiB)")
+PY
+
+# Native macOS Vulkan ICD JSON
 cat > "$STAGE/runtime_root/usr/local/share/vulkan/icd.d/nouveau_icd.json" <<'EOF'
 {
     "file_format_version": "1.0.1",
@@ -152,7 +258,7 @@ cat > "$STAGE/runtime_root/usr/local/share/vulkan/icd.d/nouveau_icd.json" <<'EOF
 EOF
 cp "$STAGE/runtime_root/usr/local/share/vulkan/icd.d/nouveau_icd.json" "$RT_HOME/share/nouveau_icd.json"
 
-# CLI, firmware fetcher, session supervisor, and double-clickable rollback script
+# CLI, firmware+VM fetcher, session supervisor, and double-clickable rollback script
 cp "$ROOT/scripts/nvgpu" "$STAGE/runtime_root/usr/local/bin/nvgpu"
 cp "$ROOT/scripts/nvgpu_firmware.py" "$RT_HOME/share/nvgpu_firmware.py"
 cp "$ROOT/scripts/nvgpu_session.py" "$RT_HOME/share/nvgpu_session.py"
@@ -163,15 +269,24 @@ chmod 755 "$STAGE/runtime_root/usr/local/bin/nvgpu" \
           "$RT_HOME/share/nvgpu_session.py" \
           "$RT_HOME/Uninstall NVGPU.command"
 
-if [[ "$INCLUDE_PROPRIETARY" == "1" && -d "$NVGPU_REPO/compute/firmware" ]]; then
-    echo "==> Including local proprietary firmware (--include-local-proprietary)"
-    for f in gb202_fmc_image.bin gb202_fmc_hash.bin gb202_fmc_sig.bin gb202_fmc_pkey.bin \
-             gb202_boot_image.bin gb202_boot_desc.bin gsp_ga10x.bin ucodes_ga10x.bin; do
-        [[ -f "$NVGPU_REPO/compute/firmware/$f" ]] && cp "$NVGPU_REPO/compute/firmware/$f" "$RT_HOME/firmware/$f"
-    done
+if [[ "$INCLUDE_PROPRIETARY" == "1" ]]; then
+    echo "==> Including local proprietary GSP firmware & prebuilt initrd_vkd.cpio (--include-local-proprietary)"
+    if [[ -d "$NVGPU_REPO/compute/firmware" ]]; then
+        for f in gb202_fmc_image.bin gb202_fmc_hash.bin gb202_fmc_sig.bin gb202_fmc_pkey.bin \
+                 gb202_boot_image.bin gb202_boot_desc.bin gsp_ga10x.bin ucodes_ga10x.bin; do
+            [[ -f "$NVGPU_REPO/compute/firmware/$f" ]] && cp "$NVGPU_REPO/compute/firmware/$f" "$RT_HOME/firmware/$f"
+        done
+    fi
+    if [[ -f "$NVLINUX_REPO/build/initrd_vkd.cpio" ]]; then
+        cp "$NVLINUX_REPO/build/initrd_vkd.cpio" "$RT_HOME/vm/initrd_vkd.cpio"
+        chmod 644 "$RT_HOME/vm/initrd_vkd.cpio"
+    else
+        echo "ERROR: Missing $NVLINUX_REPO/build/initrd_vkd.cpio for --include-local-proprietary" >&2
+        exit 1
+    fi
 fi
 
-# 3. Compile & stage NVGPU Monitor.app (native Swift menu-bar app with IOKit sleep guard)
+# 3. Compile & stage NVGPU Monitor.app (native Swift menu-bar app with sleep guard + live controls)
 echo "==> Compiling NVGPU Monitor.app (arm64, macOS 15.0+)"
 APP_BUNDLE="$STAGE/menubar_root/Applications/NVGPU Monitor.app"
 swiftc -O -target arm64-apple-macosx15.0 \
@@ -181,24 +296,36 @@ swiftc -O -target arm64-apple-macosx15.0 \
 cp "$ROOT/menubar/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 codesign -f -s - "$APP_BUNDLE"
 
-# 4. Stage optional open-source Windows gaming layer (DXVK, VKD3D-Proton, DXVK-NVAPI, CUDA/DXIL bridges)
-echo "==> Staging Windows Gaming Layer (open-source DXVK / VKD3D-Proton / NVAPI / arm64 DXIL offload)"
+# 4. Stage Windows Gaming Layer (d3d12-vm-proxy, DXVK 3.2.1, DXVK-NVAPI, open-source nvngx, nvcuda, HAGS shim, thunk ICD)
+echo "==> Staging Windows Gaming Layer (d3d12-vm-proxy, DXVK 3.2.1, NVAPI, open-source NGX, MetalFX/Mac-FG)"
 WINE_HOME="$STAGE/wine_root/Library/Application Support/NVGPU"
-DLL_SRC="$WINSTACK_REPO/sikarugir-rtx5070-dlls"
 
-# Real DXVK DLLs (not Sikarugir symlinks)
+# Real DXVK DLLs (dereference symlinks from d3d12-vm-dlls if dxvk-3.2.1 tree isn't separate)
 for dll in d3d8.dll d3d9.dll d3d10core.dll d3d11.dll dxgi.dll; do
-    [[ -f "$WINSTACK_REPO/dxvk-3.2.1/x64/$dll" ]] && cp "$WINSTACK_REPO/dxvk-3.2.1/x64/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
-    [[ -f "$WINSTACK_REPO/dxvk-3.2.1/x32/$dll" ]] && cp "$WINSTACK_REPO/dxvk-3.2.1/x32/$dll" "$WINE_HOME/wine-dlls/i386-windows/$dll"
+    if [[ -f "$WINSTACK_REPO/dxvk-3.2.1/x64/$dll" ]]; then
+        cp "$WINSTACK_REPO/dxvk-3.2.1/x64/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
+    elif [[ -e "$DLL_SRC/x86_64-windows/$dll" ]]; then
+        cp -L "$DLL_SRC/x86_64-windows/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
+    fi
+    if [[ -f "$WINSTACK_REPO/dxvk-3.2.1/x32/$dll" ]]; then
+        cp "$WINSTACK_REPO/dxvk-3.2.1/x32/$dll" "$WINE_HOME/wine-dlls/i386-windows/$dll"
+    elif [[ -e "$DLL_SRC/i386-windows/$dll" ]]; then
+        cp -L "$DLL_SRC/i386-windows/$dll" "$WINE_HOME/wine-dlls/i386-windows/$dll"
+    fi
 done
-# Open-source VKD3D-Proton, DXVK-NVAPI, CUDA shim, and arm64 DXIL bridge
-for dll in d3d12.dll d3d12core.dll nvapi64.dll nvofapi64.dll nvcuda.dll vkd3d_arm64_bridge.dll; do
-    [[ -f "$DLL_SRC/x86_64-windows/$dll" ]] && cp "$DLL_SRC/x86_64-windows/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
+
+# d3d12-vm-proxy, DXVK-NVAPI, open-source MIT nvngx core loader, and nvcuda shim
+for dll in d3d12.dll d3d12core.dll nvapi64.dll nvofapi64.dll nvcuda.dll nvngx.dll _nvngx.dll; do
+    if [[ -e "$DLL_SRC/x86_64-windows/$dll" ]]; then
+        cp -L "$DLL_SRC/x86_64-windows/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
+    fi
 done
-for dll in d3d12.dll d3d12core.dll nvapi.dll; do
-    [[ -f "$DLL_SRC/i386-windows/$dll" ]] && cp "$DLL_SRC/i386-windows/$dll" "$WINE_HOME/wine-dlls/i386-windows/$dll"
+for dll in nvapi.dll; do
+    if [[ -e "$DLL_SRC/i386-windows/$dll" ]]; then
+        cp -L "$DLL_SRC/i386-windows/$dll" "$WINE_HOME/wine-dlls/i386-windows/$dll"
+    fi
 done
-for so in nvcuda.so vkd3d_arm64_bridge.so; do
+for so in d3d12core.so nvcuda.so; do
     if [[ -f "$DLL_SRC/x86_64-unix/$so" ]]; then
         cp "$DLL_SRC/x86_64-unix/$so" "$WINE_HOME/wine-dlls/x86_64-unix/$so"
         chmod u+w "$WINE_HOME/wine-dlls/x86_64-unix/$so"
@@ -210,28 +337,29 @@ if [[ -f "$WINE_HOME/wine-dlls/x86_64-unix/nvcuda.so" ]]; then
         "$WINE_HOME/wine-dlls/x86_64-unix/nvcuda.so"
     codesign -f -s - "$WINE_HOME/wine-dlls/x86_64-unix/nvcuda.so"
 fi
-
-# arm64 DXIL offload daemon + libs
-if [[ -f "$WINSTACK_REPO/vk-arm64-thunk/build/nvk-vkd" && \
-      -f "$WINSTACK_REPO/vk-arm64-thunk/build/libvulkan_mock_arm64.dylib" && \
-      -f "$WINSTACK_REPO/vkd3d-arm64-offload/build/libvkd3d_shader_arm64.dylib" ]]; then
-    cp "$WINSTACK_REPO/vk-arm64-thunk/build/nvk-vkd" "$WINE_HOME/bin/nvk-vkd"
-    cp "$WINSTACK_REPO/vk-arm64-thunk/build/libvulkan_mock_arm64.dylib" "$WINE_HOME/lib/libvulkan_mock_arm64.dylib"
-    cp "$WINSTACK_REPO/vkd3d-arm64-offload/build/libvkd3d_shader_arm64.dylib" "$WINE_HOME/lib/libvkd3d_shader_arm64.dylib"
-    codesign -f -s - "$WINE_HOME/bin/nvk-vkd" "$WINE_HOME/lib/libvulkan_mock_arm64.dylib" "$WINE_HOME/lib/libvkd3d_shader_arm64.dylib"
+if [[ -f "$WINE_HOME/wine-dlls/x86_64-unix/d3d12core.so" ]]; then
+    codesign -f -s - "$WINE_HOME/wine-dlls/x86_64-unix/d3d12core.so"
 fi
 
-if [[ "$INCLUDE_PROPRIETARY" == "1" ]]; then
-    for dll in _nvngx.dll nvngx.dll; do
-        [[ -f "$DLL_SRC/x86_64-windows/$dll" ]] && cp "$DLL_SRC/x86_64-windows/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
-    done
-    if [[ -f "$WINSTACK_REPO/ptxjit/nvk-ptxjit" && -f "$WINSTACK_REPO/ptxjit/bin/ptxas.exe" ]]; then
-        mkdir -p "$WINE_HOME/bin/bin"
-        cp "$WINSTACK_REPO/ptxjit/nvk-ptxjit" "$WINE_HOME/bin/nvk-ptxjit"
-        cp "$WINSTACK_REPO/ptxjit/bin/ptxas.exe" "$WINE_HOME/bin/bin/ptxas.exe"
-        chmod 755 "$WINE_HOME/bin/nvk-ptxjit"
-    fi
-fi
+# Host Vulkan thunk ICD + HAGS shim
+cp "$THUNK_DYLIB" "$WINE_HOME/lib/libvulkan_nouveau_thunk.dylib"
+cp "$HAGS_DYLIB" "$WINE_HOME/lib/libwine_hags_shim.dylib"
+chmod u+w "$WINE_HOME/lib/libvulkan_nouveau_thunk.dylib" "$WINE_HOME/lib/libwine_hags_shim.dylib"
+install_name_tool -id "@rpath/libvulkan_nouveau_thunk.dylib" "$WINE_HOME/lib/libvulkan_nouveau_thunk.dylib"
+install_name_tool -id "@rpath/libwine_hags_shim.dylib" "$WINE_HOME/lib/libwine_hags_shim.dylib"
+codesign -f -s - "$WINE_HOME/lib/libvulkan_nouveau_thunk.dylib" "$WINE_HOME/lib/libwine_hags_shim.dylib"
+
+cat > "$WINE_HOME/share/nouveau_thunk_icd.x86_64.json" <<'EOF'
+{
+    "file_format_version": "1.0.1",
+    "ICD": {
+        "library_path": "/Library/Application Support/NVGPU/lib/libvulkan_nouveau_thunk.dylib",
+        "api_version": "1.4.370",
+        "library_arch": "64"
+    }
+}
+EOF
+chmod 644 "$WINE_HOME/share/nouveau_thunk_icd.x86_64.json"
 
 # 5. Audit zero external Homebrew / build-tree dynamic library links!
 echo "==> Auditing staged Mach-O binaries for zero Homebrew/build-tree dependencies..."
@@ -240,7 +368,6 @@ BAD_LINKS="$(otool -L \
     "$RT_HOME/bin/"* \
     "$APP_BUNDLE/Contents/MacOS/NVGPU Monitor" \
     "$WINE_HOME/wine-dlls/x86_64-unix/"*.so \
-    "$WINE_HOME/bin/nvk-vkd" \
     "$WINE_HOME/lib/"*.dylib 2>/dev/null | grep -E '/opt/homebrew|/usr/local/opt|/Users/' || true)"
 if [[ -n "$BAD_LINKS" ]]; then
     echo "ERROR: Found non-portable dynamic library references:" >&2
@@ -249,11 +376,19 @@ if [[ -n "$BAD_LINKS" ]]; then
 fi
 echo "    PASS: Zero Homebrew or /Users/ dylib references!"
 
+# Verify nv-vm kept com.apple.security.hypervisor entitlement
+if ! codesign -d --entitlements - "$RT_HOME/bin/nv-vm" 2>&1 | grep -q "com.apple.security.hypervisor"; then
+    echo "ERROR: staged nv-vm is missing com.apple.security.hypervisor entitlement!" >&2
+    exit 1
+fi
+echo "    PASS: nv-vm retains com.apple.security.hypervisor entitlement!"
+
 # 6. Copy & chmod pkg scripts
 cp "$ROOT/pkg/kext_scripts/preinstall" "$STAGE/kext_scripts/preinstall"
 cp "$ROOT/pkg/kext_scripts/postinstall" "$STAGE/kext_scripts/postinstall"
 cp "$ROOT/pkg/runtime_scripts/postinstall" "$STAGE/runtime_scripts/postinstall"
-chmod 755 "$STAGE/kext_scripts/preinstall" "$STAGE/kext_scripts/postinstall" "$STAGE/runtime_scripts/postinstall"
+cp "$ROOT/pkg/menubar_scripts/postinstall" "$STAGE/menubar_scripts/postinstall"
+chmod 755 "$STAGE/kext_scripts/preinstall" "$STAGE/kext_scripts/postinstall" "$STAGE/runtime_scripts/postinstall" "$STAGE/menubar_scripts/postinstall"
 
 # 7. Build component packages + final Distribution .pkg
 echo "==> Building component packages..."
@@ -272,6 +407,7 @@ pkgbuild --root "$STAGE/runtime_root" \
     "$STAGE/components/nvgpu-runtime.pkg"
 
 pkgbuild --root "$STAGE/menubar_root" \
+    --scripts "$STAGE/menubar_scripts" \
     --identifier "com.local.nvgpu.menubar" \
     --version "$VERSION" \
     --install-location "/" \

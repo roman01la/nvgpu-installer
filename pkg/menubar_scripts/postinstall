@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+APP="/Applications/NVGPU Monitor.app"
+CONSOLE_USER="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [ -d "$APP" ] && [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+    CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    if [ -n "$CONSOLE_UID" ]; then
+        pkill -u "$CONSOLE_UID" -x "NVGPU Monitor" 2>/dev/null || true
+        sleep 0.3
+        launchctl asuser "$CONSOLE_UID" open -a "$APP" >/dev/null 2>&1 || true
+    fi
+fi
+exit 0

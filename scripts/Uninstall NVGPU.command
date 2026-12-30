@@ -7,7 +7,7 @@ echo "  NVGPU macOS Driver — Safe Uninstall & Rollback"
 echo "============================================================"
 echo ""
 echo "This will:"
-echo "  1. Verify nvgpu-brokerd is not actively running"
+echo "  1. Verify nv-vm and nvgpu-brokerd are not actively running"
 echo "  2. Unload & remove /Library/Extensions/NVGPUDirect.kext"
 echo "  3. Rebuild the Apple Silicon Auxiliary Kernel Collection"
 echo "  4. Remove /Library/Application Support/NVGPU,"
@@ -26,8 +26,8 @@ rm -f "$HOME/Library/LaunchAgents/com.local.nvgpu.monitor.plist"
 if [[ -x /usr/local/bin/nvgpu ]]; then
     sudo /usr/local/bin/nvgpu uninstall
 else
-    if pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
-        echo "ERROR: nvgpu-brokerd is running. Stop GPU apps cleanly first." >&2
+    if pgrep -x nv-vm >/dev/null 2>&1 || pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
+        echo "ERROR: nv-vm or nvgpu-brokerd is running. Stop GPU apps cleanly first." >&2
         exit 1
     fi
     sudo kmutil unload -b com.local.driver.NVGPUDirect 2>/dev/null || true
