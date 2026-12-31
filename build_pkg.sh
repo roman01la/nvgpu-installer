@@ -320,6 +320,9 @@ for dll in d3d12.dll d3d12core.dll nvapi64.dll nvofapi64.dll nvcuda.dll nvngx.dl
         cp -L "$DLL_SRC/x86_64-windows/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
     fi
 done
+if [[ -f "$DLL_SRC/x86_64-windows/ngx_root.cer" ]]; then
+    cp -L "$DLL_SRC/x86_64-windows/ngx_root.cer" "$WINE_HOME/wine-dlls/x86_64-windows/ngx_root.cer"
+fi
 for dll in nvapi.dll; do
     if [[ -e "$DLL_SRC/i386-windows/$dll" ]]; then
         cp -L "$DLL_SRC/i386-windows/$dll" "$WINE_HOME/wine-dlls/i386-windows/$dll"
@@ -335,11 +338,20 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 sig = b"Wine builtin DLL\x00"
+native_skip = {"nvngx.dll", "_nvngx.dll", "nvapi.dll"}
 count = 0
+native_count = 0
 for arch in ("x86_64-windows", "i386-windows"):
     for p in sorted((root / arch).glob("*.dll")):
         data = bytearray(p.read_bytes())
         lfa = struct.unpack_from("<I", data, 0x3c)[0]
+        if p.name.lower() in native_skip:
+            if p.name.lower() in ("nvngx.dll", "_nvngx.dll"):
+                assert data[0x40:0x50] != b"Wine builtin DLL", f"Unexpected builtin stamp in {p}"
+                sec_va, sec_sz = struct.unpack_from("<II", data, lfa + 24 + 112 + 4 * 8)
+                assert sec_va > 0 and sec_sz > 0, f"Missing Authenticode SECURITY dir in {p}: va=0x{sec_va:x} sz={sec_sz}"
+            native_count += 1
+            continue
         if data[0x40:0x50] != b"Wine builtin DLL":
             if lfa < 0x40 + len(sig):
                 raise SystemExit(f"ERROR: {p} has e_lfanew=0x{lfa:x} (< 0x51), cannot stamp Wine builtin DLL signature")
@@ -348,7 +360,7 @@ for arch in ("x86_64-windows", "i386-windows"):
             p.write_bytes(data)
         assert p.read_bytes()[0x40:0x50] == b"Wine builtin DLL", f"Missing Wine builtin signature in {p}"
         count += 1
-print(f"    PASS: Verified 'Wine builtin DLL' signature on all {count} staged PE DLLs")
+print(f"    PASS: Verified 'Wine builtin DLL' signature on {count} builtin PE DLLs and preserved {native_count} native signed PE DLLs")
 PY
 for so in d3d12core.so nvcuda.so; do
     if [[ -f "$DLL_SRC/x86_64-unix/$so" ]]; then
