@@ -49,6 +49,7 @@ Because `NVGPUDirect.kext` is an ad-hoc signed `arm64e` kernel extension, Apple 
 - **MetalFX Upscaling:** `Automatic (Sub-Native → Retina)` / `Only When DLSS Upscaling Is On` / `Always 2× Supersample` / `Off`, plus **CAS Sharpening** (`Auto`, `0.25`, `0.45`, `0.70`, `Off`).
 - **Laptop Frame Generation:** `Automatic (Non-DLSS-FG Games)` / `Always On (Force 2× When DLSS-FG Off)` / `Off`.
 - **Performance Overlay (HUD):** `Off` / `Top-Left` / `Top-Right` / `Bottom-Left` / `Bottom-Right`.
+- **Automatic & Manual Self-Updates (`auto_update=on|off`):** Background GitHub Releases update checker + Apple CryptoKit SHA-256 verification while idle (plus manual **Check for Updates…**), paired with cached VM overlay relinking (`nvgpu_firmware.py --relink-vm`) so `.pkg` upgrades update `/bin/nvidia-vkd` in `<0.2s` without re-downloading NVIDIA's `.run`.
 - **Safe Sleep & Unplug Protection:** **Outline GPU** = idle & safe to sleep/unplug; **Filled GPU with bolt** = `nv-vm` or `nvgpu-brokerd` active (do not hot-unplug); **Dimmed GPU** = no eGPU attached. Intercepts macOS sleep via `IORegisterForSystemPower` and halts GSP cleanly via `SIGTERM`.
 
 *(Explicit startup environment variables like `NVGPU_METALFX_UPSCALE`, `NVGPU_METALFX_CAS`/`NVGPU_CAS_SHARPEN`, `NVGPU_MAC_FG`, and `NV_HUD` override the menu-bar setting for that launch.)*
@@ -77,3 +78,12 @@ sudo nvgpu uninstall
 ./build_pkg.sh --include-local-proprietary
 # Output: dist/NVGPU-macOS-1.2.6-macOS15-arm64-full.pkg
 ```
+
+---
+
+## Related Repositories (Five-Repo NVGPU Stack)
+- **[`nvgpu-apple-kext`](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext` (`arm64e`), GSP-RM firmware/compute runtime, bare-metal CUDA 13 (`libcudart` / `libcublas` / `cuBLASLt`), and `nvgpu-brokerd`.
+- **[`nvidia-linux-icd`](https://github.com/roman01la/nvidia-linux-icd)** — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running official NVIDIA `620.85.02` ARM64 Vulkan + native ARM64 VKD3D-Proton 3.2.
+- **[`win-stack`](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, Authenticode `nvngx`, and `nvcuda` shim.
+- **[`mesa-nvk-macos`](https://github.com/roman01la/mesa-nvk-macos)** — Native macOS port of open-source Mesa NVK + NAK producing Universal `libvulkan_nouveau.dylib`.
+- **`nvgpu-installer`** *(this repo)* — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app.
