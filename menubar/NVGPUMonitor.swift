@@ -1,4 +1,5 @@
 import Cocoa
+import CryptoKit
 import Foundation
 import IOKit
 import IOKit.pwr_mgt
@@ -18,10 +19,23 @@ private struct SteamGame: Equatable {
     let name: String
 }
 
+private struct GitHubReleaseInfo: Equatable {
+    let tagName: String
+    let version: String
+    let title: String
+    let notes: String
+    let htmlURL: String
+    let pkgName: String
+    let pkgDownloadURL: URL
+    let sha256DownloadURL: URL?
+    let inlineSHA256: String?
+}
+
 final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var mainMenu: NSMenu!
     private var pollTimer: Timer?
+    private var updateTimer: Timer?
 
     private let statusHeaderItem = NSMenuItem(title: "Checking eGPU status…", action: nil, keyEquivalent: "")
     private let hwDetailItem = NSMenuItem(title: "Hardware: —", action: nil, keyEquivalent: "")
@@ -33,7 +47,9 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let steamInstallMenuItem = NSMenuItem(title: "Steam Installation: Auto", action: nil, keyEquivalent: "")
     private let steamInstallSub = NSMenu()
     private let stopEgpuItem = NSMenuItem(title: "Stop eGPU Safely (SIGTERM)", action: #selector(stopEgpuSafely), keyEquivalent: "")
-    private let setupFwItem = NSMenuItem(title: "Install / Update NVIDIA Runtime & Firmware…", action: #selector(setupFirmware), keyEquivalent: "")
+    private let setupFwItem = NSMenuItem(title: "Install / Update NVIDIA Runtime & Firmware…", action: #selector(setupFirmwareManual), keyEquivalent: "")
+    private let checkUpdatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdatesManual), keyEquivalent: "")
+    private let autoUpdateItem = NSMenuItem(title: "Automatic Updates", action: #selector(toggleAutoUpdate), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
 
     private let upscaleMenuItem = NSMenuItem(title: "MetalFX Upscaling: Auto", action: nil, keyEquivalent: "")
@@ -54,12 +70,21 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         "cas": "auto",
         "framegen": "auto",
         "hud": "off",
+        "auto_update": "on",
     ]
 
     private var isStartingSession = false
     private var isInstallingRuntime = false
+    private var isCheckingOrInstallingUpdate = false
+    private var didAttemptStartupSetup = false
     private var userInitiatedStop = false
     private var activeSessionProc: Process?
+
+    private var availableUpdate: GitHubReleaseInfo?
+    private var stagedUpdatePkgPath: String?
+    private var stagedUpdateDirPath: String?
+    private var stagedUpdateTag: String?
+    private var skippedAutoPromptTag: String?
 
     private var rootPort: io_connect_t = 0
     private var notifyPortRef: IONotificationPortRef?
@@ -67,8 +92,10 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let nvgpuHome = "/Library/Application Support/NVGPU"
     private let nvgpuCli = "/usr/local/bin/nvgpu"
+    private let kextInfoPlist = "/Library/Extensions/NVGPUDirect.kext/Contents/Info.plist"
     private let sessionLog = "/tmp/nvgpu_session.log"
     private let setupLog = "/tmp/nvgpu_setup.log"
+    private let updateLog = "/tmp/nvgpu_update.log"
     private let candidateLogs = [
         "/tmp/nvgpu_session.log",
         "/tmp/nvvm_vkd.log",
@@ -76,7 +103,13 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         "/tmp/nvgpu_broker.log",
         "/tmp/nvgpu_broker_sikarugir.log",
         "/tmp/nvgpu_setup.log",
+        "/tmp/nvgpu_update.log",
     ]
+    private let releaseAPIEndpoints = [
+        "https://api.github.com/repos/roman01la/nvgpu-installer/releases/latest",
+        "https://api.github.com/repos/roman01la/nvgpu-apple-kext/releases/latest",
+    ]
+
     private enum StatusIconState: Hashable {
         case disconnected
         case ready
@@ -89,6 +122,17 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let settingsPath = (NSHomeDirectory() as NSString).appendingPathComponent(".config/nvgpu/settings.conf")
     private let launchAgentPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/LaunchAgents/com.local.nvgpu.monitor.plist")
+    private let cacheDirPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/com.local.nvgpu.monitor")
+    private var updatedFromMarkerPath: String {
+        return (cacheDirPath as NSString).appendingPathComponent("updated_from.txt")
+    }
+
+    private var currentAppVersion: String {
+        if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
+            return v
+        }
+        return "1.2.6"
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -100,10 +144,23 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.refreshStatus()
         }
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 21600.0, repeats: true) { [weak self] _ in
+            self?.performBackgroundUpdateTick()
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self = self else { return }
+            self.handlePostUpdateBannerIfNeeded()
+            self.triggerInitialRuntimeSetupIfNeeded()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         pollTimer?.invalidate()
+        updateTimer?.invalidate()
+        if let dir = stagedUpdateDirPath {
+            try? FileManager.default.removeItem(atPath: dir)
+        }
         if notifierObject != 0 {
             IODeregisterForSystemPower(&notifierObject)
             notifierObject = 0
@@ -135,6 +192,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "cas": "auto",
             "framegen": "auto",
             "hud": "off",
+            "auto_update": "on",
         ]
         if let text = try? String(contentsOfFile: settingsPath, encoding: .utf8) {
             for rawLine in text.split(whereSeparator: \.isNewline) {
@@ -155,11 +213,12 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let dir = (settingsPath as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         var lines = [
-            "# Live NVGPU display & frame-generation settings (hot-reloaded every ~500 ms)",
+            "# Live NVGPU display, frame-generation & update settings (hot-reloaded every ~500 ms)",
             "upscale=\(settings["upscale"] ?? "auto")",
             "cas=\(settings["cas"] ?? "auto")",
             "framegen=\(settings["framegen"] ?? "auto")",
             "hud=\(settings["hud"] ?? "off")",
+            "auto_update=\(settings["auto_update"] ?? "on")",
         ]
         if let customApp = settings["steam_app"], !customApp.isEmpty {
             lines.append("steam_app=\(customApp)")
@@ -167,6 +226,11 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let body = lines.joined(separator: "\n") + "\n"
         try? body.write(toFile: settingsPath, atomically: true, encoding: .utf8)
         syncSettingsMenuState()
+    }
+
+    private func isAutoUpdateEnabled() -> Bool {
+        let v = (settings["auto_update"] ?? "on").lowercased()
+        return v != "off" && v != "0" && v != "false"
     }
 
     private func makeSettingItem(_ title: String, key: String, value: String) -> NSMenuItem {
@@ -180,6 +244,15 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
         settings[pair[0]] = pair[1]
         saveSettings()
+    }
+
+    @objc private func toggleAutoUpdate() {
+        let next = isAutoUpdateEnabled() ? "off" : "on"
+        settings["auto_update"] = next
+        saveSettings()
+        if next == "on" {
+            performBackgroundUpdateTick()
+        }
     }
 
     private func syncSettingsMenuState() {
@@ -218,6 +291,22 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         hudMenuItem.title = "Performance Overlay (HUD): \(hudLabel)"
         for (val, item) in hudItems { item.state = (hud == val) ? .on : .off }
+
+        autoUpdateItem.state = isAutoUpdateEnabled() ? .on : .off
+        syncUpdateMenuItemTitle()
+    }
+
+    private func syncUpdateMenuItemTitle() {
+        if isCheckingOrInstallingUpdate {
+            checkUpdatesItem.title = "Updating NVGPU…"
+            checkUpdatesItem.isEnabled = false
+        } else if let rel = availableUpdate {
+            checkUpdatesItem.title = "Update Available (v\(rel.version)) — Install…"
+            checkUpdatesItem.isEnabled = !isInstallingRuntime
+        } else {
+            checkUpdatesItem.title = "Check for Updates… (v\(currentAppVersion))"
+            checkUpdatesItem.isEnabled = !isInstallingRuntime
+        }
     }
 
     // MARK: - Steam Wrapper & Installed Game Auto-Detection
@@ -305,7 +394,6 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
-        // Sort *Steam*.app wrappers first while preserving search priority
         return results.enumerated().sorted { a, b in
             let aSteam = (a.element.appPath as NSString).lastPathComponent.lowercased().contains("steam")
             let bSteam = (b.element.appPath as NSString).lastPathComponent.lowercased().contains("steam")
@@ -399,7 +487,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func rebuildSteamMenus() {
-        let busy = isInstallingRuntime
+        let busy = isInstallingRuntime || isCheckingOrInstallingUpdate
         if let w = activeWrapper, w.steamExe != nil {
             launchSteamItem.title = "Launch Steam on eGPU"
             launchSteamItem.toolTip = w.appPath
@@ -410,7 +498,6 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             launchSteamItem.isEnabled = false
         }
 
-        // Launch Game on eGPU submenu
         launchGameSub.removeAllItems()
         if activeGames.isEmpty {
             let empty = NSMenuItem(title: "No Steam Games Found", action: nil, keyEquivalent: "")
@@ -431,7 +518,6 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         runExeItem.isEnabled = !busy && activeWrapper != nil
         launchGameSub.addItem(runExeItem)
 
-        // Steam Installation submenu
         steamInstallSub.removeAllItems()
         let savedPath = settings["steam_app"] ?? ""
         let autoTitle: String
@@ -553,7 +639,6 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hudMenuItem.submenu = hudSub
         menu.addItem(hudMenuItem)
 
-        syncSettingsMenuState()
         menu.addItem(NSMenuItem.separator())
 
         let doctorItem = NSMenuItem(title: "Run Diagnostics…", action: #selector(runDoctor), keyEquivalent: "")
@@ -569,9 +654,17 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        checkUpdatesItem.target = self
+        menu.addItem(checkUpdatesItem)
+
+        autoUpdateItem.target = self
+        menu.addItem(autoUpdateItem)
+
         loginItem.target = self
         loginItem.state = FileManager.default.fileExists(atPath: launchAgentPath) ? .on : .off
         menu.addItem(loginItem)
+
+        syncSettingsMenuState()
 
         let uninstallItem = NSMenuItem(title: "Uninstall / Rollback NVGPU…", action: #selector(openUninstaller), keyEquivalent: "")
         uninstallItem.target = self
@@ -586,7 +679,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Helpers & Alerts
 
-    private func runShell(_ args: [String]) -> (Int32, String) {
+    private func runShell(_ args: [String], logFile: String? = nil) -> (Int32, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: args[0])
         p.arguments = Array(args.dropFirst())
@@ -594,6 +687,25 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         env["PATH"] = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["LANG"] = "en_US.UTF-8"
         p.environment = env
+
+        if let logPath = logFile {
+            FileManager.default.createFile(atPath: logPath, contents: nil, attributes: nil)
+            if let lh = FileHandle(forWritingAtPath: logPath) {
+                p.standardOutput = lh
+                p.standardError = lh
+                do {
+                    try p.run()
+                    p.waitUntilExit()
+                    try? lh.close()
+                    let text = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+                    return (p.terminationStatus, text)
+                } catch {
+                    try? lh.close()
+                    return (-1, error.localizedDescription)
+                }
+            }
+        }
+
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
@@ -640,9 +752,21 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func vmPids() -> [Int32] { return pidsForProcess("nv-vm") }
     private func brokerPids() -> [Int32] { return pidsForProcess("nvgpu-brokerd") }
 
+    private func isEgpuIdleForMaintenance() -> Bool {
+        return vmPids().isEmpty && brokerPids().isEmpty && !isStartingSession && !isInstallingRuntime && !isCheckingOrInstallingUpdate
+    }
+
     private func kextAttached() -> Bool {
         let (rc, out) = runShell(["/usr/sbin/ioreg", "-c", "NVGPUDriver", "-r", "-l"])
         return rc == 0 && out.contains("NVGPUDriver")
+    }
+
+    private func installedKextVersion() -> String {
+        guard let dict = NSDictionary(contentsOfFile: kextInfoPlist),
+              let ver = (dict["CFBundleShortVersionString"] as? String) ?? (dict["CFBundleVersion"] as? String) else {
+            return ""
+        }
+        return ver
     }
 
     private func firmwareReady() -> Bool {
@@ -658,13 +782,26 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             && fm.fileExists(atPath: "\(nvgpuHome)/vm/initrd_vkd.cpio")
     }
 
+    private func latestSetupProgressSummary() -> String {
+        let last = tailFile(setupLog, maxLines: 6)
+        guard !last.isEmpty else { return "Installing NVIDIA Runtime & Firmware…" }
+        let lines = last.split(whereSeparator: \.isNewline).map { String($0).trimmingCharacters(in: .whitespaces) }
+        if let prog = lines.last(where: { !$0.isEmpty }) {
+            let clean = prog.replacingOccurrences(of: "[nvgpu-fw]", with: "").trimmingCharacters(in: .whitespaces)
+            if !clean.isEmpty {
+                let clipped = clean.count > 56 ? String(clean.prefix(55)) + "…" : clean
+                return "Setup: \(clipped)"
+            }
+        }
+        return "Installing NVIDIA Runtime & Firmware…"
+    }
+
     private func drawStatusIcon(for state: StatusIconState) -> NSImage {
         let size = NSSize(width: 20, height: 18)
         let img = NSImage(size: size, flipped: false) { _ in
             NSColor.black.setStroke()
             NSColor.black.setFill()
 
-            // Left PCIe I/O bracket
             let bracket = NSBezierPath()
             bracket.move(to: NSPoint(x: 1.0, y: 15.5))
             bracket.line(to: NSPoint(x: 2.75, y: 15.5))
@@ -674,11 +811,9 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             bracket.lineJoinStyle = .round
             bracket.stroke()
 
-            // Bottom PCIe gold-finger connector tabs
             NSBezierPath(roundedRect: NSRect(x: 5.4, y: 2.4, width: 2.0, height: 1.9), xRadius: 0.45, yRadius: 0.45).fill()
             NSBezierPath(roundedRect: NSRect(x: 8.6, y: 2.4, width: 6.6, height: 1.9), xRadius: 0.45, yRadius: 0.45).fill()
 
-            // GPU card shroud
             let shroud = NSBezierPath(roundedRect: NSRect(x: 2.75, y: 4.25, width: 15.75, height: 10.0), xRadius: 2.0, yRadius: 2.0)
             let cx: CGFloat = 13.0
             let cy: CGFloat = 9.25
@@ -688,7 +823,6 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSGraphicsContext.saveGraphicsState()
                 NSGraphicsContext.current?.compositingOperation = .destinationOut
 
-                // Two left cooling vent slits
                 let vents = NSBezierPath()
                 vents.move(to: NSPoint(x: 5.1, y: 10.75))
                 vents.line(to: NSPoint(x: 6.9, y: 10.75))
@@ -698,7 +832,6 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 vents.lineCapStyle = .round
                 vents.stroke()
 
-                // Power lightning bolt cutout
                 let bolt = NSBezierPath()
                 bolt.move(to: NSPoint(x: 13.65, y: 12.85))
                 bolt.line(to: NSPoint(x: 10.65, y: 9.0))
@@ -714,7 +847,6 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 shroud.lineWidth = 1.45
                 shroud.stroke()
 
-                // Two left cooling vent slits
                 let vents = NSBezierPath()
                 vents.move(to: NSPoint(x: 5.1, y: 10.75))
                 vents.line(to: NSPoint(x: 6.9, y: 10.75))
@@ -726,15 +858,12 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
                 switch state {
                 case .ready, .disconnected:
-                    // Outer fan ring
                     let ring = NSBezierPath(ovalIn: NSRect(x: cx - 3.05, y: cy - 3.05, width: 6.1, height: 6.1))
                     ring.lineWidth = 1.2
                     ring.stroke()
 
-                    // Center hub
                     NSBezierPath(ovalIn: NSRect(x: cx - 0.9, y: cy - 0.9, width: 1.8, height: 1.8)).fill()
 
-                    // 4 angled impeller blades
                     let blades = NSBezierPath()
                     for deg in [35.0, 125.0, 215.0, 305.0] {
                         let a0 = CGFloat(deg * .pi / 180.0)
@@ -805,16 +934,33 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let attached = self.kextAttached()
             let fwOk = self.firmwareReady()
             let vmOk = self.vmReady()
+            let setupSummary = self.isInstallingRuntime ? self.latestSetupProgressSummary() : ""
 
             DispatchQueue.main.async {
+                let ver = self.currentAppVersion
                 if fwOk && vmOk {
-                    self.fwDetailItem.title = "Runtime: Ready (GSP + Linux VM 620.85.02)"
+                    self.fwDetailItem.title = "Runtime: Ready (v\(ver) · NVIDIA 620.85.02)"
                 } else if fwOk && !vmOk {
-                    self.fwDetailItem.title = "Runtime: GSP OK · Linux VM Setup Needed"
+                    self.fwDetailItem.title = "Runtime: v\(ver) · GSP OK · Linux VM Setup Needed"
                 } else if !fwOk && vmOk {
-                    self.fwDetailItem.title = "Runtime: Linux VM OK · GSP Missing"
+                    self.fwDetailItem.title = "Runtime: v\(ver) · Linux VM OK · GSP Missing"
                 } else {
-                    self.fwDetailItem.title = "Runtime: Missing (click Install / Update Runtime)"
+                    self.fwDetailItem.title = self.isInstallingRuntime
+                        ? "Runtime: v\(ver) · Downloading NVIDIA 620.85.02…"
+                        : "Runtime: v\(ver) · Missing (click Install / Update Runtime)"
+                }
+
+                self.syncUpdateMenuItemTitle()
+
+                if self.isCheckingOrInstallingUpdate {
+                    self.setStatusIcon(
+                        state: .installing,
+                        tooltip: "Downloading or installing NVGPU update"
+                    )
+                    self.statusHeaderItem.title = "Updating NVGPU for macOS…"
+                    self.stopEgpuItem.isEnabled = false
+                    self.setupFwItem.isEnabled = false
+                    return
                 }
 
                 if self.isInstallingRuntime {
@@ -822,7 +968,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         state: .installing,
                         tooltip: "Downloading & extracting NVIDIA 620.85.02 GSP firmware and Linux VM overlay"
                     )
-                    self.statusHeaderItem.title = "Installing NVIDIA Runtime & Firmware…"
+                    self.statusHeaderItem.title = setupSummary
                     self.stopEgpuItem.isEnabled = false
                     self.setupFwItem.isEnabled = false
                     return
@@ -854,23 +1000,34 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.statusHeaderItem.title = "Starting eGPU Session…"
                     self.hwDetailItem.title = attached ? "Hardware: Blackwell eGPU Attached" : "Hardware: Starting"
                     self.stopEgpuItem.isEnabled = true
-                } else if attached {
-                    let ready = fwOk || vmOk
-                    self.setStatusIcon(
-                        state: ready ? .ready : .setupNeeded,
-                        tooltip: ready ? "eGPU idle — safe to sleep or unplug" : "eGPU attached — click Install / Update NVIDIA Runtime"
-                    )
-                    self.statusHeaderItem.title = ready ? "eGPU Idle — Safe to Unplug" : "eGPU Attached — Setup Needed"
-                    self.hwDetailItem.title = "Hardware: Blackwell eGPU Attached"
-                    self.stopEgpuItem.isEnabled = false
                 } else {
-                    self.setStatusIcon(
-                        state: .disconnected,
-                        tooltip: "No NVGPUDriver device attached (plug in eGPU or reboot after kext install)"
-                    )
-                    self.statusHeaderItem.title = "No eGPU Detected — Safe"
-                    self.hwDetailItem.title = "Hardware: Not Attached"
-                    self.stopEgpuItem.isEnabled = false
+                    if attached {
+                        let ready = fwOk && vmOk
+                        self.setStatusIcon(
+                            state: ready ? .ready : .setupNeeded,
+                            tooltip: ready ? "eGPU idle — safe to sleep or unplug" : "eGPU attached — click Install / Update NVIDIA Runtime"
+                        )
+                        self.statusHeaderItem.title = ready ? "eGPU Idle — Safe to Unplug" : "eGPU Attached — Runtime Setup Needed"
+                        self.hwDetailItem.title = "Hardware: Blackwell eGPU Attached"
+                        self.stopEgpuItem.isEnabled = false
+                    } else {
+                        self.setStatusIcon(
+                            state: .disconnected,
+                            tooltip: "No NVGPUDriver device attached (plug in eGPU or reboot after kext install)"
+                        )
+                        self.statusHeaderItem.title = "No eGPU Detected — Safe"
+                        self.hwDetailItem.title = "Hardware: Not Attached"
+                        self.stopEgpuItem.isEnabled = false
+                    }
+
+                    // If an automatic update finished staging while a game was active, prompt once idle
+                    if self.isAutoUpdateEnabled(),
+                       let rel = self.availableUpdate,
+                       self.stagedUpdateTag == rel.tagName,
+                       self.stagedUpdatePkgPath != nil,
+                       self.skippedAutoPromptTag != rel.tagName {
+                        self.promptToInstallStagedAutoUpdate(rel)
+                    }
                 }
             }
         }
@@ -901,7 +1058,6 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case UInt32(bitPattern: Int32(bitPattern: 0xe0000270)): // kIOMessageCanSystemSleep
             IOAllowPowerChange(rootPort, arg)
         case UInt32(bitPattern: Int32(bitPattern: 0xe0000280)): // kIOMessageSystemWillSleep
-            // Send DART-safe SIGTERM to session supervisors first, then nv-vm / nvgpu-brokerd.
             gracefulStopEgpu(timeoutSeconds: 15.0)
             IOAllowPowerChange(rootPort, arg)
         default:
@@ -942,17 +1098,22 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Direct Zero-Terminal Launching
 
     private func launchNvgpuRun(args: [String], label: String) {
-        guard !isInstallingRuntime else { return }
+        guard !isInstallingRuntime && !isCheckingOrInstallingUpdate else { return }
         if !FileManager.default.isExecutableFile(atPath: nvgpuCli) {
             showAlert(title: "NVGPU CLI Missing", message: "Expected \(nvgpuCli) to be installed. Re-run the NVGPU .pkg installer.", style: .critical)
             return
         }
-        if !vmReady() {
-            showAlert(
-                title: "NVIDIA Runtime Not Set Up",
-                message: "Click \"Install / Update NVIDIA Runtime & Firmware…\" in the menu bar to download the official NVIDIA 620.85.02 runtime before launching games.",
-                style: .warning
-            )
+        if !vmReady() || !firmwareReady() {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "NVIDIA Runtime Setup Needed"
+            alert.informativeText = "The NVIDIA 620.85.02 GSP firmware and Linux VM overlay have not finished installing yet. Set them up now?"
+            alert.addButton(withTitle: "Install Now")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn {
+                startRuntimeSetup(automatic: false)
+            }
             return
         }
 
@@ -1112,6 +1273,533 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: - Automatic Initial Runtime Setup & Manual Setup
+
+    private func triggerInitialRuntimeSetupIfNeeded() {
+        guard !didAttemptStartupSetup else { return }
+        didAttemptStartupSetup = true
+
+        if !firmwareReady() || !vmReady() {
+            startRuntimeSetup(automatic: true)
+        } else {
+            scheduleInitialAutoUpdateCheck(delaySeconds: 8.0)
+        }
+    }
+
+    private func scheduleInitialAutoUpdateCheck(delaySeconds: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
+            self?.performBackgroundUpdateTick()
+        }
+    }
+
+    @objc private func setupFirmwareManual() {
+        startRuntimeSetup(automatic: false)
+    }
+
+    private func startRuntimeSetup(automatic: Bool) {
+        guard !isInstallingRuntime && !isCheckingOrInstallingUpdate else { return }
+        if !vmPids().isEmpty || !brokerPids().isEmpty {
+            if !automatic {
+                showAlert(title: "eGPU Is Active", message: "Click \"Stop eGPU Safely (SIGTERM)\" before updating the NVIDIA runtime and firmware.", style: .warning)
+            }
+            return
+        }
+        guard FileManager.default.isExecutableFile(atPath: nvgpuCli) else {
+            if !automatic {
+                showAlert(title: "NVGPU CLI Missing", message: "Expected \(nvgpuCli) to be installed.", style: .critical)
+            }
+            return
+        }
+
+        isInstallingRuntime = true
+        rebuildSteamMenus()
+        refreshStatus()
+
+        let fm = FileManager.default
+        let canWriteDirectly = fm.isWritableFile(atPath: "\(nvgpuHome)/firmware") && fm.isWritableFile(atPath: "\(nvgpuHome)/vm")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let ok: Bool
+            let errMsg: String
+            if canWriteDirectly {
+                let (rc, out) = self.runShell([self.nvgpuCli, "setup"], logFile: self.setupLog)
+                ok = (rc == 0) && self.firmwareReady() && self.vmReady()
+                errMsg = ok ? "" : (out.isEmpty ? "nvgpu setup exited with status \(rc)" : out)
+            } else {
+                let cmd = "\(self.nvgpuCli) setup > \(self.setupLog) 2>&1"
+                let res = self.runAdminShell(cmd)
+                ok = res.0 && self.firmwareReady() && self.vmReady()
+                errMsg = res.1
+            }
+
+            DispatchQueue.main.async {
+                self.isInstallingRuntime = false
+                self.rebuildSteamMenus()
+                self.refreshStatus()
+
+                if ok {
+                    if !automatic {
+                        self.showAlert(
+                            title: "NVIDIA Runtime & Firmware Ready",
+                            message: "Successfully installed Blackwell GSP firmware and Linux VM 620.85.02 runtime. You can now launch Steam or games directly from the menu bar."
+                        )
+                    }
+                    if automatic {
+                        self.scheduleInitialAutoUpdateCheck(delaySeconds: 6.0)
+                    }
+                } else if errMsg.lowercased().contains("canceled") || errMsg.lowercased().contains("cancelled") {
+                    return
+                } else {
+                    let snippet = self.tailFile(self.setupLog, maxLines: 14)
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.alertStyle = automatic ? .warning : .critical
+                    alert.messageText = automatic ? "Automatic NVIDIA Runtime Setup Incomplete" : "Runtime Setup Failed"
+                    alert.informativeText = snippet.isEmpty ? errMsg : snippet
+                    alert.addButton(withTitle: "Retry")
+                    alert.addButton(withTitle: "Later")
+                    alert.addButton(withTitle: "Open Log")
+                    let resp = alert.runModal()
+                    if resp == .alertFirstButtonReturn {
+                        self.startRuntimeSetup(automatic: false)
+                    } else if resp == .alertThirdButtonReturn {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: self.setupLog))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Manual & Automatic Self-Update (GitHub Releases)
+
+    private func parseVersionComponents(_ raw: String) -> [Int] {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("v") || s.hasPrefix("V") {
+            s.removeFirst()
+        }
+        if let dash = s.firstIndex(of: "-") {
+            s = String(s[..<dash])
+        }
+        return s.split(separator: ".").map { Int($0) ?? 0 }
+    }
+
+    private func isNewerVersion(remote: String, than current: String) -> Bool {
+        let r = parseVersionComponents(remote)
+        let c = parseVersionComponents(current)
+        let n = max(r.count, c.count)
+        for i in 0..<n {
+            let rv = i < r.count ? r[i] : 0
+            let cv = i < c.count ? c[i] : 0
+            if rv != cv { return rv > cv }
+        }
+        return false
+    }
+
+    private func fetchDataSync(from url: URL, acceptJSON: Bool = false, timeout: TimeInterval = 30.0) throws -> Data {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.setValue("NVGPUMonitor/\(currentAppVersion)", forHTTPHeaderField: "User-Agent")
+        if acceptJSON {
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var outData: Data?
+        var outErr: Error?
+        var statusCode = 0
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+            if let http = resp as? HTTPURLResponse {
+                statusCode = http.statusCode
+            }
+            outData = data
+            outErr = err
+            sem.signal()
+        }
+        task.resume()
+        sem.wait()
+        if let err = outErr {
+            throw err
+        }
+        guard (200..<300).contains(statusCode), let data = outData else {
+            throw NSError(domain: "NVGPUUpdate", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(statusCode) from \(url.host ?? "GitHub")"])
+        }
+        return data
+    }
+
+    private func downloadFileSync(from url: URL, to dstURL: URL, timeout: TimeInterval = 600.0) throws {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.setValue("NVGPUMonitor/\(currentAppVersion)", forHTTPHeaderField: "User-Agent")
+        let sem = DispatchSemaphore(value: 0)
+        var tmpURL: URL?
+        var outErr: Error?
+        var statusCode = 0
+        let task = URLSession.shared.downloadTask(with: req) { loc, resp, err in
+            if let http = resp as? HTTPURLResponse {
+                statusCode = http.statusCode
+            }
+            if let loc = loc, err == nil, (200..<300).contains(statusCode) {
+                do {
+                    try? FileManager.default.removeItem(at: dstURL)
+                    try FileManager.default.moveItem(at: loc, to: dstURL)
+                    tmpURL = dstURL
+                } catch {
+                    outErr = error
+                }
+            } else {
+                outErr = err
+            }
+            sem.signal()
+        }
+        task.resume()
+        sem.wait()
+        if let err = outErr {
+            throw err
+        }
+        guard (200..<300).contains(statusCode), tmpURL != nil else {
+            throw NSError(domain: "NVGPUUpdate", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Download failed (HTTP \(statusCode))"])
+        }
+    }
+
+    private func fetchLatestGitHubRelease() throws -> GitHubReleaseInfo {
+        var lastError: Error?
+        for endpoint in releaseAPIEndpoints {
+            guard let url = URL(string: endpoint) else { continue }
+            do {
+                let data = try fetchDataSync(from: url, acceptJSON: true, timeout: 20.0)
+                guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tagName = obj["tag_name"] as? String,
+                      let assets = obj["assets"] as? [[String: Any]] else {
+                    throw NSError(domain: "NVGPUUpdate", code: -1, userInfo: [NSLocalizedDescriptionKey: "Malformed GitHub release response"])
+                }
+                var ver = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if ver.hasPrefix("v") || ver.hasPrefix("V") { ver.removeFirst() }
+                let title = (obj["name"] as? String) ?? "NVGPU for macOS v\(ver)"
+                let notes = (obj["body"] as? String) ?? ""
+                let htmlURL = (obj["html_url"] as? String) ?? "https://github.com/roman01la/nvgpu-installer/releases"
+
+                var foundPkgName: String?
+                var foundPkgURL: URL?
+                var foundInlineSHA: String?
+                var shaAssetMap: [String: URL] = [:]
+
+                for asset in assets {
+                    guard let name = asset["name"] as? String,
+                          let dlStr = asset["browser_download_url"] as? String,
+                          let dlURL = URL(string: dlStr) else { continue }
+                    if name.hasSuffix(".pkg.sha256") {
+                        shaAssetMap[name] = dlURL
+                    } else if name.hasPrefix("NVGPU-macOS-") && name.hasSuffix(".pkg") && !name.hasSuffix("-full.pkg") {
+                        foundPkgName = name
+                        foundPkgURL = dlURL
+                        if let dig = asset["digest"] as? String, dig.lowercased().hasPrefix("sha256:") {
+                            let hex = String(dig.dropFirst("sha256:".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if hex.count == 64 {
+                                foundInlineSHA = hex
+                            }
+                        }
+                    }
+                }
+
+                guard let pkgName = foundPkgName, let pkgURL = foundPkgURL else {
+                    throw NSError(domain: "NVGPUUpdate", code: -2, userInfo: [NSLocalizedDescriptionKey: "No macOS .pkg asset attached to release \(tagName)"])
+                }
+                return GitHubReleaseInfo(
+                    tagName: tagName,
+                    version: ver,
+                    title: title,
+                    notes: notes,
+                    htmlURL: htmlURL,
+                    pkgName: pkgName,
+                    pkgDownloadURL: pkgURL,
+                    sha256DownloadURL: shaAssetMap["\(pkgName).sha256"],
+                    inlineSHA256: foundInlineSHA
+                )
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? NSError(domain: "NVGPUUpdate", code: -3, userInfo: [NSLocalizedDescriptionKey: "Unable to reach GitHub Releases"])
+    }
+
+    private func sha256Hex(ofFile path: String) throws -> String {
+        let url = URL(fileURLWithPath: path)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while autoreleasepool(invoking: {
+            let chunk = handle.readData(ofLength: 1024 * 1024)
+            if chunk.isEmpty { return false }
+            hasher.update(data: chunk)
+            return true
+        }) {}
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func stageAndVerifyRelease(_ rel: GitHubReleaseInfo) throws -> (String, String) {
+        if stagedUpdateTag == rel.tagName,
+           let existingPkg = stagedUpdatePkgPath,
+           let existingDir = stagedUpdateDirPath,
+           FileManager.default.fileExists(atPath: existingPkg) {
+            return (existingPkg, existingDir)
+        }
+
+        var expectedSHA = rel.inlineSHA256
+        if expectedSHA == nil, let shaURL = rel.sha256DownloadURL {
+            let shaData = try fetchDataSync(from: shaURL, acceptJSON: false, timeout: 20.0)
+            if let shaTxt = String(data: shaData, encoding: .utf8),
+               let tok = shaTxt.split(whereSeparator: { $0.isWhitespace }).first {
+                let cand = String(tok).lowercased()
+                if cand.count == 64 {
+                    expectedSHA = cand
+                }
+            }
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: cacheDirPath, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let stageDir = (cacheDirPath as NSString).appendingPathComponent("update-\(UUID().uuidString)")
+        try fm.createDirectory(atPath: stageDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let pkgPath = (stageDir as NSString).appendingPathComponent(rel.pkgName)
+
+        do {
+            try downloadFileSync(from: rel.pkgDownloadURL, to: URL(fileURLWithPath: pkgPath))
+            let actualSHA = try sha256Hex(ofFile: pkgPath)
+            if let exp = expectedSHA, actualSHA.lowercased() != exp.lowercased() {
+                throw NSError(
+                    domain: "NVGPUUpdate",
+                    code: -10,
+                    userInfo: [NSLocalizedDescriptionKey: "SHA-256 mismatch for \(rel.pkgName) (expected \(exp.prefix(12))…, got \(actualSHA.prefix(12))…)"]
+                )
+            }
+        } catch {
+            try? fm.removeItem(atPath: stageDir)
+            throw error
+        }
+
+        if let oldDir = stagedUpdateDirPath, oldDir != stageDir {
+            try? fm.removeItem(atPath: oldDir)
+        }
+        stagedUpdateDirPath = stageDir
+        stagedUpdatePkgPath = pkgPath
+        stagedUpdateTag = rel.tagName
+        return (pkgPath, stageDir)
+    }
+
+    @objc private func checkForUpdatesManual() {
+        guard !isInstallingRuntime && !isCheckingOrInstallingUpdate else { return }
+
+        if let rel = availableUpdate {
+            presentUpdateDialog(rel, isAutomatic: false)
+            return
+        }
+
+        isCheckingOrInstallingUpdate = true
+        syncUpdateMenuItemTitle()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let rel = try self.fetchLatestGitHubRelease()
+                DispatchQueue.main.async {
+                    self.isCheckingOrInstallingUpdate = false
+                    if self.isNewerVersion(remote: rel.version, than: self.currentAppVersion) {
+                        self.availableUpdate = rel
+                        self.syncUpdateMenuItemTitle()
+                        self.presentUpdateDialog(rel, isAutomatic: false)
+                    } else {
+                        self.availableUpdate = nil
+                        self.syncUpdateMenuItemTitle()
+                        self.showAlert(
+                            title: "You're Up to Date",
+                            message: "NVGPU for macOS v\(self.currentAppVersion) is currently the latest version available."
+                        )
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isCheckingOrInstallingUpdate = false
+                    self.syncUpdateMenuItemTitle()
+                    self.showAlert(
+                        title: "Update Check Failed",
+                        message: error.localizedDescription,
+                        style: .warning
+                    )
+                }
+            }
+        }
+    }
+
+    private func performBackgroundUpdateTick() {
+        guard isAutoUpdateEnabled() else { return }
+        guard !isInstallingRuntime && !isCheckingOrInstallingUpdate else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            guard let rel = try? self.fetchLatestGitHubRelease(),
+                  self.isNewerVersion(remote: rel.version, than: self.currentAppVersion) else {
+                return
+            }
+
+            DispatchQueue.main.async {
+                self.availableUpdate = rel
+                self.syncUpdateMenuItemTitle()
+            }
+
+            // Stage & verify silently in the background so installation is instant when idle
+            guard let _ = try? self.stageAndVerifyRelease(rel) else { return }
+
+            DispatchQueue.main.async {
+                if self.isEgpuIdleForMaintenance() && self.skippedAutoPromptTag != rel.tagName {
+                    self.promptToInstallStagedAutoUpdate(rel)
+                }
+            }
+        }
+    }
+
+    private func promptToInstallStagedAutoUpdate(_ rel: GitHubReleaseInfo) {
+        guard skippedAutoPromptTag != rel.tagName else { return }
+        skippedAutoPromptTag = rel.tagName
+        presentUpdateDialog(rel, isAutomatic: true)
+    }
+
+    private func presentUpdateDialog(_ rel: GitHubReleaseInfo, isAutomatic: Bool) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        let stagedReady = (stagedUpdateTag == rel.tagName && stagedUpdatePkgPath != nil)
+        alert.messageText = isAutomatic
+            ? "NVGPU Update Ready to Install (v\(rel.version))"
+            : "NVGPU Update Available — v\(rel.version)"
+        alert.informativeText = stagedReady
+            ? "Installed: v\(currentAppVersion) → New: v\(rel.version) (downloaded & SHA-256 verified)."
+            : "Installed: v\(currentAppVersion) → New: v\(rel.version)."
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 520, height: 210))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 505, height: 210))
+        tv.isEditable = false
+        tv.font = NSFont.systemFont(ofSize: 12.0)
+        tv.string = rel.notes.isEmpty ? rel.title : rel.notes
+        scroll.documentView = tv
+        alert.accessoryView = scroll
+
+        alert.addButton(withTitle: "Install Update")
+        alert.addButton(withTitle: "Later")
+        alert.addButton(withTitle: "View on GitHub")
+
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            installReleaseUpdate(rel)
+        } else if resp == .alertSecondButtonReturn {
+            skippedAutoPromptTag = rel.tagName
+        } else if resp == .alertThirdButtonReturn, let u = URL(string: rel.htmlURL) {
+            skippedAutoPromptTag = rel.tagName
+            NSWorkspace.shared.open(u)
+        }
+    }
+
+    private func installReleaseUpdate(_ rel: GitHubReleaseInfo) {
+        guard !isCheckingOrInstallingUpdate && !isInstallingRuntime else { return }
+        if !vmPids().isEmpty || !brokerPids().isEmpty {
+            showAlert(
+                title: "eGPU Is Active",
+                message: "Click \"Stop eGPU Safely (SIGTERM)\" and wait for the eGPU to become idle before installing NVGPU v\(rel.version).",
+                style: .warning
+            )
+            return
+        }
+
+        isCheckingOrInstallingUpdate = true
+        rebuildSteamMenus()
+        refreshStatus()
+
+        let oldAppVer = currentAppVersion
+        let oldKextVer = installedKextVersion()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let (pkgPath, stageDir) = try self.stageAndVerifyRelease(rel)
+                if !self.vmPids().isEmpty || !self.brokerPids().isEmpty {
+                    throw NSError(domain: "NVGPUUpdate", code: -20, userInfo: [NSLocalizedDescriptionKey: "eGPU became active during download. Stop the active session safely before installing."])
+                }
+
+                try? FileManager.default.createDirectory(atPath: self.cacheDirPath, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let markerBody = "\(oldAppVer)\n\(oldKextVer)\n"
+                try? markerBody.write(toFile: self.updatedFromMarkerPath, atomically: true, encoding: .utf8)
+
+                // Run installer under nohup so menubar postinstall relaunching NVGPU Monitor never interrupts installer
+                let sqPkg = pkgPath.replacingOccurrences(of: "'", with: "'\\''")
+                let sqDir = stageDir.replacingOccurrences(of: "'", with: "'\\''")
+                let sqLog = self.updateLog.replacingOccurrences(of: "'", with: "'\\''")
+                let cmd = "/usr/bin/nohup /bin/sh -c '/usr/sbin/installer -pkg '\\''\(sqPkg)'\\'' -target / > '\\''\(sqLog)'\\'' 2>&1; rc=$?; rm -rf '\\''\(sqDir)'\\''; exit $rc'"
+                let (ok, errMsg) = self.runAdminShell(cmd)
+
+                DispatchQueue.main.async {
+                    self.isCheckingOrInstallingUpdate = false
+                    self.rebuildSteamMenus()
+                    self.refreshStatus()
+                    if !ok {
+                        try? FileManager.default.removeItem(atPath: self.updatedFromMarkerPath)
+                        if !errMsg.lowercased().contains("canceled") && !errMsg.lowercased().contains("cancelled") {
+                            let snippet = self.tailFile(self.updateLog, maxLines: 14)
+                            self.showAlert(
+                                title: "Update Installation Failed",
+                                message: snippet.isEmpty ? errMsg : snippet,
+                                style: .critical
+                            )
+                        }
+                    } else {
+                        // Normally menubar postinstall has already replaced this process with the new build
+                        self.stagedUpdatePkgPath = nil
+                        self.stagedUpdateDirPath = nil
+                        self.stagedUpdateTag = nil
+                        self.availableUpdate = nil
+                        self.syncUpdateMenuItemTitle()
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isCheckingOrInstallingUpdate = false
+                    self.rebuildSteamMenus()
+                    self.refreshStatus()
+                    self.showAlert(
+                        title: "Update Download / Verification Failed",
+                        message: error.localizedDescription,
+                        style: .critical
+                    )
+                }
+            }
+        }
+    }
+
+    private func handlePostUpdateBannerIfNeeded() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: updatedFromMarkerPath),
+              let raw = try? String(contentsOfFile: updatedFromMarkerPath, encoding: .utf8) else {
+            return
+        }
+        try? fm.removeItem(atPath: updatedFromMarkerPath)
+        let parts = raw.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let oldAppVer = parts.first ?? ""
+        let oldKextVer = parts.count > 1 ? parts[1] : ""
+        guard !oldAppVer.isEmpty, oldAppVer != currentAppVersion else { return }
+
+        let newKextVer = installedKextVersion()
+        if !oldKextVer.isEmpty && !newKextVer.isEmpty && oldKextVer != newKextVer {
+            showAlert(
+                title: "Updated to NVGPU v\(currentAppVersion) — Reboot Required",
+                message: "NVGPUDirect.kext was updated (v\(oldKextVer) → v\(newKextVer)). Reboot macOS once to activate the updated kernel extension.",
+                style: .informational
+            )
+        } else {
+            showAlert(
+                title: "Updated to NVGPU v\(currentAppVersion)",
+                message: "Update complete (from v\(oldAppVer)). NVGPUDirect.kext v\(newKextVer.isEmpty ? "1.2.4" : newKextVer) did not change, so no reboot is required."
+            )
+        }
+    }
+
     // MARK: - Native Admin & Diagnostics Actions
 
     private func runAdminShell(_ shellCmd: String) -> (Bool, String) {
@@ -1163,45 +1851,6 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func setupFirmware() {
-        guard !isInstallingRuntime else { return }
-        if !vmPids().isEmpty || !brokerPids().isEmpty {
-            showAlert(title: "eGPU Is Active", message: "Click \"Stop eGPU Safely (SIGTERM)\" before updating the NVIDIA runtime and firmware.", style: .warning)
-            return
-        }
-        isInstallingRuntime = true
-        refreshStatus()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            let cmd = "\(self.nvgpuCli) setup > \(self.setupLog) 2>&1"
-            let (ok, errMsg) = self.runAdminShell(cmd)
-            DispatchQueue.main.async {
-                self.isInstallingRuntime = false
-                self.refreshStatus()
-                if ok {
-                    self.showAlert(
-                        title: "NVIDIA Runtime & Firmware Ready",
-                        message: "Successfully installed Blackwell GSP firmware and Linux VM 620.85.02 runtime. You can now launch Steam or games directly from the menu bar."
-                    )
-                } else if errMsg.lowercased().contains("canceled") || errMsg.lowercased().contains("cancelled") {
-                    return
-                } else {
-                    let snippet = self.tailFile(self.setupLog, maxLines: 14)
-                    NSApp.activate(ignoringOtherApps: true)
-                    let alert = NSAlert()
-                    alert.alertStyle = .critical
-                    alert.messageText = "Runtime Setup Failed"
-                    alert.informativeText = snippet.isEmpty ? errMsg : snippet
-                    alert.addButton(withTitle: "OK")
-                    alert.addButton(withTitle: "Open Log")
-                    if alert.runModal() == .alertSecondButtonReturn {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: self.setupLog))
-                    }
-                }
-            }
-        }
-    }
-
     @objc private func openEgpuLog() {
         let fm = FileManager.default
         var newestPath: String?
@@ -1246,6 +1895,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 if ok {
                     try? FileManager.default.removeItem(atPath: self.launchAgentPath)
+                    try? FileManager.default.removeItem(atPath: self.cacheDirPath)
                     self.showAlert(
                         title: "NVGPU Uninstalled",
                         message: "All NVGPU files were removed. Reboot macOS to finish removing NVGPUDirect.kext from the Auxiliary Kernel Collection."

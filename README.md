@@ -30,14 +30,15 @@ Because `NVGPUDirect.kext` is an ad-hoc signed `arm64e` kernel extension, Apple 
 6. Reboot into macOS.
 
 ### Step 2: Double-Click the `.pkg`
-- Public clean package: `NVGPU-macOS-1.2.5-macOS15-arm64.pkg`
-- Local full package: `NVGPU-macOS-1.2.5-macOS15-arm64-full.pkg` (includes GSP firmware + prebuilt `initrd_vkd.cpio`)
-- **NVGPU Monitor** launches automatically in your menu bar when installation finishes.
+- Public clean package: `NVGPU-macOS-1.2.6-macOS15-arm64.pkg`
+- Local full package: `NVGPU-macOS-1.2.6-macOS15-arm64-full.pkg` (includes GSP firmware + prebuilt `initrd_vkd.cpio`)
+- **NVGPU Monitor** launches automatically in your menu bar when installation finishes and **automatically runs initial NVIDIA 620.85.02 runtime & GSP firmware setup** in the background on first launch.
 - If `NVGPUDirect.kext` is newly installed or upgraded, reboot once to activate the AuxKC. If v1.2.4 is already loaded, no reboot is needed.
 - If macOS shows *System Software Blocked*, open **System Settings → Privacy & Security** and click **Allow**.
 
 ### Step 3: Play Directly from the Menu Bar
-- *(Clean public `.pkg` only)* Click **NVGPU Monitor → Install / Update NVIDIA Runtime & Firmware…** once (uses macOS password / Touch ID prompt).
+- Wait for **NVGPU Monitor**'s automatic first-run NVIDIA runtime setup to show `Runtime: Ready` (or re-run manually anytime via **Install / Update NVIDIA Runtime & Firmware…**).
+- Built-in **Automatic Updates** (background GitHub Release download + SHA-256 verification while idle, with cached VM overlay relinking so upgrades don't re-download NVIDIA's `.run`) and manual **Check for Updates…** keep the stack current from the menu bar.
 - Click **Launch Steam on eGPU** or pick an installed game directly from **Launch Game on eGPU ▸**.
   - Auto-detects Windows Wine Steam wrappers (`Sikarugir`, `Kegworks`, `Games`, `Wineskin` in `~/Applications` and `/Applications`), skipping native macOS `/Applications/Steam.app`, or choose a custom wrapper via **Steam Installation ▸ Choose Steam / Wine Wrapper (.app)…**.
   - Also includes **Run Windows .exe on eGPU…**, **Run Diagnostics…**, **Open eGPU Log**, and **Uninstall / Rollback NVGPU…** — all native macOS UI with no Terminal windows.
@@ -70,9 +71,9 @@ sudo nvgpu uninstall
 ```bash
 # Public clean redistributable .pkg (zero proprietary NVIDIA binaries)
 ./build_pkg.sh
-# Output: dist/NVGPU-macOS-1.2.5-macOS15-arm64.pkg
+# Output: dist/NVGPU-macOS-1.2.6-macOS15-arm64.pkg
 
 # Local full .pkg (includes GSP firmware + prebuilt initrd_vkd.cpio)
 ./build_pkg.sh --include-local-proprietary
-# Output: dist/NVGPU-macOS-1.2.5-macOS15-arm64-full.pkg
+# Output: dist/NVGPU-macOS-1.2.6-macOS15-arm64-full.pkg
 ```

@@ -473,12 +473,18 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = Non
             cw.finish()
             _zstd_compress_file(ov_cpio, ov_zst, level=1)
 
+            saved_ov = vm_dir / "nvidia_overlay.cpio.zst"
+            saved_ov_tmp = vm_dir / ".nvidia_overlay.cpio.zst.tmp"
+            shutil.copyfile(ov_zst, saved_ov_tmp)
+            os.chmod(saved_ov_tmp, 0o644)
+            saved_ov_tmp.replace(saved_ov)
+
             out_initrd = vm_dir / "initrd_vkd.cpio"
             out_tmp = vm_dir / ".initrd_vkd.cpio.tmp"
             with out_tmp.open("wb") as out_f:
                 with base_initrd.open("rb") as bf:
                     shutil.copyfileobj(bf, out_f, length=1024 * 1024)
-                with ov_zst.open("rb") as of:
+                with saved_ov.open("rb") as of:
                     shutil.copyfileobj(of, out_f, length=1024 * 1024)
             os.chmod(out_tmp, 0o644)
             out_tmp.replace(out_initrd)
@@ -486,6 +492,58 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = Non
                 f"[nvgpu-fw]   wrote initrd_vkd.cpio          ({out_initrd.stat().st_size:,} bytes, "
                 f"{len(vm_extracted)} NVIDIA ARM64 libs + GSP overlay)"
             )
+
+
+def relink_vm_initrd(vm_dir: Path) -> bool:
+    """Re-concatenate updated initrd_base.cpio.zst with cached nvidia_overlay.cpio.zst on .pkg upgrade."""
+    import mmap
+
+    base_zst = vm_dir / "initrd_base.cpio.zst"
+    saved_ov = vm_dir / "nvidia_overlay.cpio.zst"
+    out_initrd = vm_dir / "initrd_vkd.cpio"
+    if not base_zst.is_file():
+        return False
+
+    # Recover Frame 2 (NVIDIA overlay) from an existing v1.2.4/v1.2.5 2-frame initrd_vkd.cpio if needed
+    if not saved_ov.is_file() and out_initrd.is_file() and out_initrd.stat().st_size > 16:
+        zlib_p = find_zstd_lib()
+        if zlib_p is not None:
+            lib = ctypes.CDLL(str(zlib_p))
+            lib.ZSTD_findFrameCompressedSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            lib.ZSTD_findFrameCompressedSize.restype = ctypes.c_size_t
+            lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+            lib.ZSTD_isError.restype = ctypes.c_uint
+            # Stream-safe mmap pointer via copy-on-write ACCESS_COPY (never modifies the file on disk)
+            with out_initrd.open("rb") as f:
+                total = out_initrd.stat().st_size
+                mm_cw = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY)
+                try:
+                    c_arr = (ctypes.c_char * total).from_buffer(mm_cw)
+                    f1_sz = lib.ZSTD_findFrameCompressedSize(ctypes.addressof(c_arr), total)
+                    if not lib.ZSTD_isError(f1_sz) and 0 < f1_sz < total:
+                        ov_tmp = vm_dir / ".nvidia_overlay.cpio.zst.tmp"
+                        f.seek(f1_sz)
+                        with ov_tmp.open("wb") as ov_f:
+                            shutil.copyfileobj(f, ov_f, length=1024 * 1024)
+                        os.chmod(ov_tmp, 0o644)
+                        ov_tmp.replace(saved_ov)
+                finally:
+                    del c_arr
+                    mm_cw.close()
+
+    if not saved_ov.is_file():
+        return False
+
+    out_tmp = vm_dir / ".initrd_vkd.cpio.tmp"
+    with out_tmp.open("wb") as out_f:
+        with base_zst.open("rb") as bf:
+            shutil.copyfileobj(bf, out_f, length=1024 * 1024)
+        with saved_ov.open("rb") as of:
+            shutil.copyfileobj(of, out_f, length=1024 * 1024)
+    os.chmod(out_tmp, 0o644)
+    out_tmp.replace(out_initrd)
+    print(f"[nvgpu-fw] Relinked {out_initrd} ({out_initrd.stat().st_size:,} bytes) from updated initrd_base.cpio.zst")
+    return True
 
 
 def verify_firmware_dir(fw_dir: Path) -> list[str]:
@@ -515,9 +573,15 @@ def main(argv: list[str]) -> int:
                     help="Copy already-extracted firmware/*.bin blobs from an existing directory")
     ap.add_argument("--check", action="store_true",
                     help="Only check whether all required firmware blobs are present")
+    ap.add_argument("--relink-vm", action="store_true",
+                    help="Relink initrd_vkd.cpio from updated initrd_base.cpio.zst and cached nvidia_overlay.cpio.zst")
     args = ap.parse_args(argv)
 
     fw_dir: Path = args.out
+    vm_dir_arg: Path = args.vm_dir if args.vm_dir is not None else (fw_dir.parent / "vm")
+    if args.relink_vm:
+        relink_vm_initrd(vm_dir_arg)
+        return 0
     if args.check:
         missing = verify_firmware_dir(fw_dir)
         if missing:

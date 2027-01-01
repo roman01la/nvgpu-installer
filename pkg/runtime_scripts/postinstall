@@ -3,8 +3,18 @@ set -eu
 
 NVGPU_HOME="/Library/Application Support/NVGPU"
 mkdir -p "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm" /usr/local/bin /usr/local/share/vulkan/icd.d
-chmod 755 "$NVGPU_HOME" "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm" "$NVGPU_HOME/bin" "$NVGPU_HOME/lib" "$NVGPU_HOME/share"
+chmod 755 "$NVGPU_HOME" "$NVGPU_HOME/bin" "$NVGPU_HOME/lib" "$NVGPU_HOME/share"
+chown root:admin "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm" 2>/dev/null || true
+chmod 775 "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm"
 chmod 755 /usr/local/bin/nvgpu "$NVGPU_HOME/Uninstall NVGPU.command"
 chmod 644 /usr/local/share/vulkan/icd.d/nouveau_icd.json
+
+# On .pkg upgrades, automatically relink updated initrd_base.cpio.zst with any existing NVIDIA 620.85.02 overlay
+if [ -f "$NVGPU_HOME/share/nvgpu_firmware.py" ] && [ -f "$NVGPU_HOME/vm/initrd_base.cpio.zst" ]; then
+    /usr/bin/python3 "$NVGPU_HOME/share/nvgpu_firmware.py" \
+        --out "$NVGPU_HOME/firmware" \
+        --vm-dir "$NVGPU_HOME/vm" \
+        --relink-vm >/dev/null 2>&1 || true
+fi
 
 exit 0
