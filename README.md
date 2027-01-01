@@ -30,8 +30,8 @@ Because `NVGPUDirect.kext` is an ad-hoc signed `arm64e` kernel extension, Apple 
 6. Reboot into macOS.
 
 ### Step 2: Double-Click the `.pkg`
-- Public clean package: `NVGPU-macOS-1.2.4-macOS15-arm64.pkg`
-- Local full package: `NVGPU-macOS-1.2.4-macOS15-arm64-full.pkg` (includes GSP firmware + prebuilt `initrd_vkd.cpio`)
+- Public clean package: `NVGPU-macOS-1.2.5-macOS15-arm64.pkg`
+- Local full package: `NVGPU-macOS-1.2.5-macOS15-arm64-full.pkg` (includes GSP firmware + prebuilt `initrd_vkd.cpio`)
 - **NVGPU Monitor** launches automatically in your menu bar when installation finishes.
 - If `NVGPUDirect.kext` is newly installed or upgraded, reboot once to activate the AuxKC. If v1.2.4 is already loaded, no reboot is needed.
 - If macOS shows *System Software Blocked*, open **System Settings → Privacy & Security** and click **Allow**.
@@ -70,9 +70,9 @@ sudo nvgpu uninstall
 ```bash
 # Public clean redistributable .pkg (zero proprietary NVIDIA binaries)
 ./build_pkg.sh
-# Output: dist/NVGPU-macOS-1.2.4-macOS15-arm64.pkg
+# Output: dist/NVGPU-macOS-1.2.5-macOS15-arm64.pkg
 
 # Local full .pkg (includes GSP firmware + prebuilt initrd_vkd.cpio)
 ./build_pkg.sh --include-local-proprietary
-# Output: dist/NVGPU-macOS-1.2.4-macOS15-arm64-full.pkg
+# Output: dist/NVGPU-macOS-1.2.5-macOS15-arm64-full.pkg
 ```
