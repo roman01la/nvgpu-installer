@@ -42,8 +42,8 @@
     </choice>
 
     <choice id="choice_runtime"
-            title="NVGPU Linux VM, Vulkan/Compute Runtime &amp; CLI"
-            description="Installs the Hypervisor.framework ARM64 Linux micro-VM (nv-vm + VKD3D-Proton 3.2 server), Universal Mesa NVK ICD, GSP-RM compute broker, and /usr/local/bin/nvgpu CLI (zero Homebrew dependencies)."
+            title="NVGPU Linux VM, CUDA 13 / PyTorch Compute Runtime, Vulkan &amp; CLI"
+            description="Installs the Hypervisor.framework ARM64 Linux micro-VM (nv-vm + VKD3D-Proton 3.2 + Compute mode for PyTorch/Triton/ComfyUI/vLLM), universal libcuda.dylib (arm64+x86_64), bare-metal libcudart/libcublas + Metal hybrid, Universal Mesa NVK ICD, GSP-RM broker, and /usr/local/bin/nvgpu CLI (zero Homebrew dependencies)."
             start_selected="true"
             enabled="false">
         <pkg-ref id="com.local.nvgpu.runtime"/>
@@ -63,8 +63,8 @@
         <pkg-ref id="com.local.nvgpu.wine"/>
     </choice>
 
-    <pkg-ref id="com.local.nvgpu.kext" version="1.2.7">nvgpu-kext.pkg</pkg-ref>
-    <pkg-ref id="com.local.nvgpu.runtime" version="1.2.7">nvgpu-runtime.pkg</pkg-ref>
-    <pkg-ref id="com.local.nvgpu.menubar" version="1.2.7">nvgpu-menubar.pkg</pkg-ref>
-    <pkg-ref id="com.local.nvgpu.wine" version="1.2.7">nvgpu-wine.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.kext" version="1.3.0">nvgpu-kext.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.runtime" version="1.3.0">nvgpu-runtime.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.menubar" version="1.3.0">nvgpu-menubar.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.wine" version="1.3.0">nvgpu-wine.pkg</pkg-ref>
 </installer-gui-script>

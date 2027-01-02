@@ -46,6 +46,14 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let launchGameSub = NSMenu()
     private let steamInstallMenuItem = NSMenuItem(title: "Steam Installation: Auto", action: nil, keyEquivalent: "")
     private let steamInstallSub = NSMenu()
+    private let computeMenuItem = NSMenuItem(title: "Compute (PyTorch / CUDA 13)", action: nil, keyEquivalent: "")
+    private let computeSub = NSMenu()
+    private let computeStartStopItem = NSMenuItem(title: "Start Compute VM", action: #selector(toggleComputeVM), keyEquivalent: "")
+    private let computeInitItem = NSMenuItem(title: "Initialize Python/PyTorch Compute Runtime…", action: #selector(initComputeRuntime), keyEquivalent: "")
+    private let computeShellItem = NSMenuItem(title: "Open Compute Shell (Terminal)", action: #selector(openComputeShell), keyEquivalent: "")
+    private let computeJupyterItem = NSMenuItem(title: "Launch JupyterLab (localhost:8888)", action: #selector(launchJupyterLab), keyEquivalent: "")
+    private let computeComfyItem = NSMenuItem(title: "Launch ComfyUI (localhost:8188)", action: #selector(launchComfyUI), keyEquivalent: "")
+    private let copyCudaEnvItem = NSMenuItem(title: "Copy CUDA 13 Shell Environment", action: #selector(copyCudaEnv), keyEquivalent: "")
     private let stopEgpuItem = NSMenuItem(title: "Stop eGPU Safely (SIGTERM)", action: #selector(stopEgpuSafely), keyEquivalent: "")
     private let setupFwItem = NSMenuItem(title: "Install / Update NVIDIA Runtime & Firmware…", action: #selector(setupFirmwareManual), keyEquivalent: "")
     private let checkUpdatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdatesManual), keyEquivalent: "")
@@ -96,8 +104,10 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let sessionLog = "/tmp/nvgpu_session.log"
     private let setupLog = "/tmp/nvgpu_setup.log"
     private let updateLog = "/tmp/nvgpu_update.log"
+    private let computeSock = "/tmp/nvgpu_compute.sock"
     private let candidateLogs = [
         "/tmp/nvgpu_session.log",
+        "/tmp/nvvm_compute.log",
         "/tmp/nvvm_vkd.log",
         "/tmp/sikarugir-rtx5070-nv-vm.log",
         "/tmp/nvgpu_broker.log",
@@ -131,7 +141,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "1.2.7"
+        return "1.3.0"
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -589,6 +599,24 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(steamInstallMenuItem)
         rebuildSteamMenus()
 
+        // Compute (PyTorch / Triton / CUDA 13) submenu
+        computeStartStopItem.target = self
+        computeInitItem.target = self
+        computeShellItem.target = self
+        computeJupyterItem.target = self
+        computeComfyItem.target = self
+        copyCudaEnvItem.target = self
+        computeSub.addItem(computeStartStopItem)
+        computeSub.addItem(computeShellItem)
+        computeSub.addItem(NSMenuItem.separator())
+        computeSub.addItem(computeJupyterItem)
+        computeSub.addItem(computeComfyItem)
+        computeSub.addItem(NSMenuItem.separator())
+        computeSub.addItem(computeInitItem)
+        computeSub.addItem(copyCudaEnvItem)
+        computeMenuItem.submenu = computeSub
+        menu.addItem(computeMenuItem)
+
         stopEgpuItem.target = self
         stopEgpuItem.isEnabled = false
         menu.addItem(stopEgpuItem)
@@ -931,6 +959,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self else { return }
             let vPids = self.vmPids()
             let bPids = self.brokerPids()
+            let isComputeMode = !vPids.isEmpty && FileManager.default.fileExists(atPath: self.computeSock)
             let attached = self.kextAttached()
             let fwOk = self.firmwareReady()
             let vmOk = self.vmReady()
@@ -951,6 +980,13 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
 
                 self.syncUpdateMenuItemTitle()
+                let busyMaint = self.isInstallingRuntime || self.isCheckingOrInstallingUpdate
+                self.computeStartStopItem.title = isComputeMode ? "Stop Compute VM (SIGTERM)" : "Start Compute VM"
+                self.computeStartStopItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
+                self.computeInitItem.isEnabled = !busyMaint && vPids.isEmpty && bPids.isEmpty
+                self.computeShellItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
+                self.computeJupyterItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
+                self.computeComfyItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
 
                 if self.isCheckingOrInstallingUpdate {
                     self.setStatusIcon(
@@ -979,17 +1015,18 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.isStartingSession = false
                     var parts: [String] = []
                     if !vPids.isEmpty {
-                        parts.append("Linux VM · PID \(vPids.map(String.init).joined(separator: ", "))")
+                        let modeTag = isComputeMode ? "Compute (nv-vm)" : "Gaming (nv-vm)"
+                        parts.append("\(modeTag) · PID \(vPids.map(String.init).joined(separator: ", "))")
                     }
                     if !bPids.isEmpty {
-                        parts.append("Broker · PID \(bPids.map(String.init).joined(separator: ", "))")
+                        parts.append("Bare-Metal CUDA (nvgpu-brokerd) · PID \(bPids.map(String.init).joined(separator: ", "))")
                     }
                     let summary = parts.joined(separator: " + ")
                     self.setStatusIcon(
                         state: .active,
                         tooltip: "\(summary) — do NOT hot-unplug USB4 cable"
                     )
-                    self.statusHeaderItem.title = "eGPU ACTIVE (\(summary)) — Do Not Unplug"
+                    self.statusHeaderItem.title = "eGPU ACTIVE: \(summary)"
                     self.hwDetailItem.title = attached ? "Hardware: Blackwell eGPU Attached" : "Hardware: Active Session"
                     self.stopEgpuItem.isEnabled = true
                 } else if self.isStartingSession {
@@ -1190,6 +1227,69 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.gracefulStopEgpu(timeoutSeconds: 25.0)
         }
+    }
+
+    // MARK: - Compute (PyTorch / CUDA 13) Actions
+
+    private func openInTerminal(_ command: String) {
+        let escaped = command
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let source = """
+        tell application "Terminal"
+            activate
+            do script "\(escaped)"
+        end tell
+        """
+        var errInfo: NSDictionary?
+        if let script = NSAppleScript(source: source) {
+            script.executeAndReturnError(&errInfo)
+        }
+    }
+
+    @objc private func toggleComputeVM() {
+        let isComputeRunning = !vmPids().isEmpty && FileManager.default.fileExists(atPath: computeSock)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let sub = isComputeRunning ? "stop" : "start"
+            let (rc, out) = self.runShell([self.nvgpuCli, "compute", sub])
+            DispatchQueue.main.async {
+                self.refreshStatus()
+                if rc != 0 {
+                    self.showAlert(
+                        title: isComputeRunning ? "Failed to Stop Compute VM" : "Failed to Start Compute VM",
+                        message: out.trimmingCharacters(in: .whitespacesAndNewlines),
+                        style: .warning
+                    )
+                }
+            }
+        }
+    }
+
+    @objc private func initComputeRuntime() {
+        openInTerminal("\(nvgpuCli) compute init")
+    }
+
+    @objc private func openComputeShell() {
+        openInTerminal("\(nvgpuCli) sh")
+    }
+
+    @objc private func launchJupyterLab() {
+        openInTerminal("\(nvgpuCli) jupyter")
+    }
+
+    @objc private func launchComfyUI() {
+        openInTerminal("\(nvgpuCli) comfyui")
+    }
+
+    @objc private func copyCudaEnv() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString("eval \"$(\(nvgpuCli) cuda-env)\"", forType: .string)
+        showAlert(
+            title: "Copied CUDA 13 Environment",
+            message: "Paste `eval \"$(nvgpu cuda-env)\"` into your Terminal to point native macOS apps at universal libcuda.dylib (or use `--bare-metal` for libcudart/libcublas)."
+        )
     }
 
     @objc private func launchSteamOnEGPU() {

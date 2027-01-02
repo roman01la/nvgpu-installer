@@ -2,7 +2,8 @@
 """
 Safe NVGPU session supervisor for:
   - Wine/Steam gaming via nvidia-linux-d3d12 (nv-vm ARM64 Linux micro-VM)
-  - Native macOS Vulkan/compute via nvgpu-brokerd + nvk-shaderd
+  - Linux CUDA 13 / PyTorch / Triton compute via nv-vm --compute
+  - Native macOS Vulkan & Bare-Metal CUDA 13 / hybrid Metal via nvgpu-brokerd
 
 Invariants preserved:
   - Only the launcher that booted nv-vm / nvgpu-brokerd may shut it down, and
@@ -17,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -102,10 +104,58 @@ def vkd_ready(path: str) -> bool:
     return _ping_daemon(path, VKD_PING, 0x4E565644, 1)
 
 
+def compute_sock_ready(path: str, exec_bin: str = "") -> bool:
+    if not path or not os.path.exists(path):
+        return False
+    try:
+        if not stat.S_ISSOCK(os.lstat(path).st_mode):
+            return False
+    except OSError:
+        return False
+    if exec_bin and os.access(exec_bin, os.X_OK):
+        r = subprocess.run(
+            [exec_bin, "--sock", path, "--status"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+        return r.returncode == 0
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        try:
+            s.connect(path)
+            return True
+        except OSError:
+            return False
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _proc_pids(exact_name: str) -> list[int]:
+    r = subprocess.run(["/usr/bin/pgrep", "-x", exact_name],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                       text=True, check=False)
+    if r.returncode != 0:
+        return []
+    out: list[int] = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.isdigit():
+            out.append(int(line))
+    return out
+
+
 def _proc_running(exact_name: str) -> bool:
-    return subprocess.run(["/usr/bin/pgrep", "-x", exact_name],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          check=False).returncode == 0
+    return bool(_proc_pids(exact_name))
 
 
 def slugify_cache_name(name: str) -> str:
@@ -466,7 +516,7 @@ def _run_native_broker(argv: list[str]) -> int:
                     if _proc_running("nv-vm"):
                         raise RuntimeError(
                             "nv-vm is currently active on the eGPU. "
-                            "Stop Wine/Steam sessions cleanly before launching native Vulkan/compute apps."
+                            "Run 'nvgpu compute stop' or stop Steam/Wine cleanly before launching bare-metal/native apps."
                         )
                     with flock_path(leases, fcntl.LOCK_EX | fcntl.LOCK_NB):
                         fd = os.open(broker_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -533,12 +583,355 @@ def _run_native_broker(argv: list[str]) -> int:
     return 128 + interrupted if interrupted else status
 
 
+def _compute_meta_path() -> Path:
+    return Path(f"/tmp/nvgpu_compute_{os.getuid()}.meta.json")
+
+
+def _default_compute_disk() -> str:
+    return os.environ.get(
+        "NVGPU_COMPUTE_DISK",
+        str(Path.home() / "Library/Application Support/NVGPU/compute-rootfs.ext4"),
+    )
+
+
+def _default_compute_share() -> str:
+    return os.environ.get("NVGPU_COMPUTE_SHARE", str(Path.home()))
+
+
+def _build_compute_vm_cmd(
+    disk: str,
+    share: str,
+    ram_mb: int,
+    ports: list[str],
+    compute_sock: str,
+    vkd_sock: str,
+) -> list[str]:
+    vm_bin = os.environ["NV_VM_BIN"]
+    vm_kernel = os.environ["NV_VM_KERNEL"]
+    vm_dtb = os.environ["NV_VM_DTB"]
+    vm_initrd = os.environ["NV_VM_INITRD"]
+    for req in (vm_bin, vm_kernel, vm_dtb, vm_initrd):
+        if not Path(req).is_file():
+            raise RuntimeError(
+                f"Linux VM runtime asset missing: {req}\n"
+                f"Run: sudo nvgpu setup"
+            )
+    cmd = [vm_bin, vm_kernel, vm_dtb, vm_initrd, "--gpu", "--compute",
+           "--compute-sock", compute_sock, "--daemon", vkd_sock]
+    if disk and Path(disk).is_file():
+        cmd += ["--disk", disk]
+    if share and Path(share).is_dir():
+        cmd += ["--share", share]
+    if ram_mb > 0:
+        cmd += ["--ram-mb", str(ram_mb)]
+    for p in ports:
+        if p:
+            cmd += ["--port", p]
+    return cmd
+
+
+def _wait_compute_halt(pid: int, log_path: str, timeout_s: float = 45.0) -> None:
+    if _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + timeout_s
+    while _pid_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if _pid_alive(pid):
+        raise RuntimeError(
+            f"Compute nv-vm (pid {pid}) did not exit within {timeout_s:.0f}s after SIGTERM; see {log_path}"
+        )
+    if Path(log_path).is_file():
+        with open(log_path, "rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+            tail = stream.read()
+        if HALT not in tail:
+            raise RuntimeError(f"nv-vm shutdown unconfirmed (missing GSP halt); check {log_path}")
+
+
+def _compute_start(argv: list[str]) -> int:
+    compute_sock = os.environ.get("NVGPU_COMPUTE_SOCK", "/tmp/nvgpu_compute.sock")
+    vkd_sock = os.environ.get("NVK_VKD_SOCK", "/tmp/nvk_vkd.sock")
+    log_path = os.environ.get("NV_VM_COMPUTE_LOG", "/tmp/nvvm_compute.log")
+    exec_bin = os.environ.get("NVGPU_EXEC_BIN", "/Library/Application Support/NVGPU/bin/nvgpu-exec")
+    disk = _default_compute_disk()
+    share = _default_compute_share()
+    ram_mb = int(os.environ.get("NVGPU_COMPUTE_RAM_MB", "0") or "0")
+    ports: list[str] = []
+
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--ram-mb" and i + 1 < len(argv):
+            ram_mb = int(argv[i + 1]); i += 2
+        elif tok == "--disk" and i + 1 < len(argv):
+            disk = argv[i + 1]; i += 2
+        elif tok == "--share" and i + 1 < len(argv):
+            share = argv[i + 1]; i += 2
+        elif tok == "--port" and i + 1 < len(argv):
+            ports.append(argv[i + 1]); i += 2
+        else:
+            raise RuntimeError(f"Unknown compute start option: {tok}")
+
+    gate = f"/tmp/nvgpu-launch-{os.getuid()}.lock"
+    with flock_path(gate, fcntl.LOCK_EX):
+        if compute_sock_ready(compute_sock, exec_bin):
+            print(f"[nvgpu] Compute nv-vm is already running on {compute_sock} (CUDA/Vulkan on {vkd_sock})", flush=True)
+            return 0
+        if _proc_running("nvgpu-brokerd"):
+            raise RuntimeError(
+                "nvgpu-brokerd (Bare-Metal CUDA / Vulkan) is active on the eGPU. "
+                "Stop native apps cleanly before starting Compute VM."
+            )
+        if _proc_running("nv-vm"):
+            raise RuntimeError(
+                "Gaming nv-vm is currently active without compute virtio devices. "
+                "Stop Steam/Wine cleanly first, then run 'nvgpu compute start'."
+            )
+
+        cmd = _build_compute_vm_cmd(disk, share, ram_mb, ports, compute_sock, vkd_sock)
+        for sock_p in (compute_sock, vkd_sock):
+            try:
+                if os.path.exists(sock_p) and stat.S_ISSOCK(os.lstat(sock_p).st_mode):
+                    os.unlink(sock_p)
+            except OSError:
+                pass
+        vfd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(vfd, "wb") as stream:
+            proc = subprocess.Popen(
+                cmd,
+                env=dict(os.environ),
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        deadline = time.monotonic() + 60.0
+        while not (compute_sock_ready(compute_sock, exec_bin) and vkd_ready(vkd_sock)):
+            if interrupted:
+                _wait_compute_halt(proc.pid, log_path)
+                return 128 + interrupted
+            if proc.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError(f"Compute nv-vm failed to start; see {log_path}")
+            time.sleep(0.1)
+
+        meta = {
+            "pid": proc.pid,
+            "compute_sock": compute_sock,
+            "vkd_sock": vkd_sock,
+            "disk": disk if Path(disk).is_file() else "",
+            "share": share if Path(share).is_dir() else "",
+            "ram_mb": ram_mb,
+            "ports": ports,
+            "log": log_path,
+            "started_at": int(time.time()),
+        }
+        _compute_meta_path().write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"[nvgpu] Started Compute nv-vm (pid {proc.pid}) on {compute_sock} + {vkd_sock}\n"
+            f"[nvgpu] Share: {meta['share'] or '(none)'}  Disk: {meta['disk'] or '(ramfs only — run nvgpu compute init)'}",
+            flush=True,
+        )
+    return 0
+
+
+def _compute_stop() -> int:
+    compute_sock = os.environ.get("NVGPU_COMPUTE_SOCK", "/tmp/nvgpu_compute.sock")
+    vkd_sock = os.environ.get("NVK_VKD_SOCK", "/tmp/nvk_vkd.sock")
+    log_path = os.environ.get("NV_VM_COMPUTE_LOG", "/tmp/nvvm_compute.log")
+    meta_path = _compute_meta_path()
+    meta: dict = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    if meta.get("log"):
+        log_path = str(meta["log"])
+
+    gate = f"/tmp/nvgpu-launch-{os.getuid()}.lock"
+    with flock_path(gate, fcntl.LOCK_EX):
+        pids: list[int] = []
+        mpid = int(meta.get("pid") or 0)
+        if mpid > 1 and _pid_alive(mpid):
+            pids.append(mpid)
+        else:
+            for p in _proc_pids("nv-vm"):
+                if os.path.exists(compute_sock):
+                    pids.append(p)
+        if not pids:
+            print("[nvgpu] Compute nv-vm is already stopped.", flush=True)
+            meta_path.unlink(missing_ok=True)
+            return 0
+        for p in pids:
+            print(f"[nvgpu] Stopping Compute nv-vm (pid {p}) cleanly via SIGTERM...", flush=True)
+            _wait_compute_halt(p, log_path)
+        meta_path.unlink(missing_ok=True)
+        for sock_p in (compute_sock, vkd_sock):
+            try:
+                if os.path.exists(sock_p) and stat.S_ISSOCK(os.lstat(sock_p).st_mode):
+                    os.unlink(sock_p)
+            except OSError:
+                pass
+        print("[nvgpu] Compute VM stopped, /opt/nvgpu ext4 unmounted, and GSP RISC-V halted cleanly.", flush=True)
+    return 0
+
+
+def _compute_status() -> int:
+    compute_sock = os.environ.get("NVGPU_COMPUTE_SOCK", "/tmp/nvgpu_compute.sock")
+    vkd_sock = os.environ.get("NVK_VKD_SOCK", "/tmp/nvk_vkd.sock")
+    exec_bin = os.environ.get("NVGPU_EXEC_BIN", "/Library/Application Support/NVGPU/bin/nvgpu-exec")
+    disk = Path(_default_compute_disk())
+    meta_path = _compute_meta_path()
+    meta: dict = {}
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+
+    vm_pids = _proc_pids("nv-vm")
+    broker_pids = _proc_pids("nvgpu-brokerd")
+    comp_up = compute_sock_ready(compute_sock, exec_bin)
+
+    if vm_pids and comp_up:
+        mode = f"Compute (nv-vm, pid {','.join(map(str, vm_pids))})"
+    elif vm_pids:
+        mode = f"Gaming (nv-vm, pid {','.join(map(str, vm_pids))})"
+    elif broker_pids:
+        mode = f"Bare-Metal CUDA (nvgpu-brokerd, pid {','.join(map(str, broker_pids))})"
+    else:
+        mode = "Idle (safe to sleep or unplug eGPU)"
+
+    print(f"GPU Mode:      {mode}")
+    print(f"Compute Sock:  {compute_sock} ({'READY' if comp_up else 'inactive'})")
+    print(f"CUDA/VK Sock:  {vkd_sock} ({'READY' if vkd_ready(vkd_sock) else 'inactive'})")
+    if disk.is_file():
+        st = disk.stat()
+        logical_gb = st.st_size / (1024 ** 3)
+        alloc_gb = (st.st_blocks * 512) / (1024 ** 3)
+        print(f"Compute Disk:  {disk} ({alloc_gb:.2f} GiB used / {logical_gb:.0f} GiB sparse ext4)")
+    else:
+        print(f"Compute Disk:  NOT INITIALIZED ({disk}) -> run: nvgpu compute init")
+    if meta and vm_pids:
+        ram = f"{meta['ram_mb']} MiB" if meta.get("ram_mb") else "auto (40% host RAM)"
+        ports = ", ".join(meta.get("ports") or []) or "(none)"
+        print(f"VM Config:     RAM={ram}  Share={meta.get('share') or _default_compute_share()}  Ports={ports}")
+    return 0
+
+
+def _compute_exec(argv: list[str]) -> int:
+    compute_sock = os.environ.get("NVGPU_COMPUTE_SOCK", "/tmp/nvgpu_compute.sock")
+    vkd_sock = os.environ.get("NVK_VKD_SOCK", "/tmp/nvk_vkd.sock")
+    log_path = os.environ.get("NV_VM_COMPUTE_LOG", "/tmp/nvvm_compute.log")
+    exec_bin = os.environ.get("NVGPU_EXEC_BIN", "/Library/Application Support/NVGPU/bin/nvgpu-exec")
+    disk = _default_compute_disk()
+    share = _default_compute_share()
+    ram_mb = int(os.environ.get("NVGPU_COMPUTE_RAM_MB", "0") or "0")
+    ports: list[str] = []
+    no_tty = False
+    cwd_override = ""
+
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok == "--port" and i + 1 < len(argv):
+            ports.append(argv[i + 1]); i += 2
+        elif tok == "--ram-mb" and i + 1 < len(argv):
+            ram_mb = int(argv[i + 1]); i += 2
+        elif tok == "--disk" and i + 1 < len(argv):
+            disk = argv[i + 1]; i += 2
+        elif tok == "--share" and i + 1 < len(argv):
+            share = argv[i + 1]; i += 2
+        elif tok == "--cwd" and i + 1 < len(argv):
+            cwd_override = argv[i + 1]; i += 2
+        elif tok == "-T":
+            no_tty = True; i += 1
+        else:
+            break
+    cmd_args = argv[i:]
+    if not cmd_args:
+        raise RuntimeError("Missing guest command for compute exec")
+    if not os.access(exec_bin, os.X_OK):
+        raise RuntimeError(f"nvgpu-exec not found at {exec_bin}")
+
+    gate = f"/tmp/nvgpu-launch-{os.getuid()}.lock"
+    leases = gate + ".clients"
+    vm_proc = None
+    status = 1
+
+    with contextlib.ExitStack() as session:
+        try:
+            with flock_path(gate, fcntl.LOCK_EX):
+                if interrupted:
+                    return 128 + interrupted
+                if not compute_sock_ready(compute_sock, exec_bin):
+                    if _proc_running("nvgpu-brokerd"):
+                        raise RuntimeError(
+                            "nvgpu-brokerd (Bare-Metal CUDA / Vulkan) is active on the eGPU. "
+                            "Stop native apps cleanly before running Compute VM commands."
+                        )
+                    if _proc_running("nv-vm"):
+                        raise RuntimeError(
+                            "Gaming nv-vm is currently active without compute virtio devices. "
+                            "Stop Steam/Wine cleanly first before running Compute VM commands."
+                        )
+                    with flock_path(leases, fcntl.LOCK_EX | fcntl.LOCK_NB):
+                        vm_cmd = _build_compute_vm_cmd(disk, share, ram_mb, ports, compute_sock, vkd_sock)
+                        vfd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                        with os.fdopen(vfd, "wb") as stream:
+                            vm_proc = subprocess.Popen(
+                                vm_cmd,
+                                env=dict(os.environ),
+                                stdout=stream,
+                                stderr=subprocess.STDOUT,
+                                start_new_session=True,
+                            )
+                        deadline = time.monotonic() + 60.0
+                        while not compute_sock_ready(compute_sock, exec_bin):
+                            if interrupted:
+                                return 128 + interrupted
+                            if vm_proc.poll() is not None or time.monotonic() >= deadline:
+                                raise RuntimeError(f"Compute nv-vm failed to start; see {log_path}")
+                            time.sleep(0.1)
+                session.enter_context(flock_path(leases, fcntl.LOCK_SH))
+
+            exec_cmd = [exec_bin, "--sock", compute_sock]
+            if no_tty:
+                exec_cmd.append("-T")
+            if cwd_override:
+                exec_cmd += ["--cwd", cwd_override]
+            exec_cmd.append("--")
+            exec_cmd.extend(cmd_args)
+            status = run_child(exec_cmd, wine_mode=False)
+        finally:
+            session.close()
+            if vm_proc is not None:
+                with flock_path(gate, fcntl.LOCK_EX), flock_path(leases, fcntl.LOCK_EX):
+                    _wait_compute_halt(vm_proc.pid, log_path)
+                    print("[nvgpu] Compute VM stopped cleanly — safe to sleep or unplug eGPU.", flush=True)
+    return 128 + interrupted if interrupted else status
+
+
 def main(argv: list[str]) -> int:
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _cancel)
 
     if not argv:
         raise RuntimeError("Missing command to execute")
+
+    if argv[0] == "--compute-start":
+        return _compute_start(argv[1:])
+    if argv[0] == "--compute-stop":
+        return _compute_stop()
+    if argv[0] == "--compute-status":
+        return _compute_status()
+    if argv[0] == "--compute-exec":
+        return _compute_exec(argv[1:])
 
     if os.environ.get("NVGPU_SESSION_MODE") == "wine":
         return _run_wine_vm(argv)

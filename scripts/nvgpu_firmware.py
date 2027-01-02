@@ -464,8 +464,10 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = Non
                 cw.add_symlink("usr/lib/aarch64-linux-gnu/libcuda.so", "libcuda.so.1")
             if f"libnvidia-ptxjitcompiler.so.{nv_ver}" in vm_extracted:
                 cw.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ptxjitcompiler.so.1", f"libnvidia-ptxjitcompiler.so.{nv_ver}")
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ptxjitcompiler.so", "libnvidia-ptxjitcompiler.so.1")
             if f"libnvidia-ml.so.{nv_ver}" in vm_extracted:
                 cw.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1", f"libnvidia-ml.so.{nv_ver}")
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ml.so", "libnvidia-ml.so.1")
             if "10_nvidia.json" in vm_json_extracted:
                 cw.add_file("usr/share/glvnd/egl_vendor.d/10_nvidia.json", vm_json_extracted["10_nvidia.json"], 0o644)
             for fw_name in ("gsp_ga10x.bin", "ucodes_ga10x.bin"):

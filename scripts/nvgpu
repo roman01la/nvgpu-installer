@@ -7,9 +7,9 @@ export LANG="${LANG:-en_US.UTF-8}"
 export LC_CTYPE="${LC_CTYPE:-UTF-8}"
 
 NVGPU_HOME="${NVGPU_HOME:-/Library/Application Support/NVGPU}"
-NVGPU_BIN="$NVGPU_HOME/bin"
-NVGPU_LIB="$NVGPU_HOME/lib"
-NVGPU_SHARE="$NVGPU_HOME/share"
+NVGPU_BIN="${NVGPU_BIN:-$NVGPU_HOME/bin}"
+NVGPU_LIB="${NVGPU_LIB:-$NVGPU_HOME/lib}"
+NVGPU_SHARE="${NVGPU_SHARE:-$NVGPU_HOME/share}"
 NVGPU_VM_DIR="${NVGPU_VM_DIR:-$NVGPU_HOME/vm}"
 NVGPU_FW_DIR="${NVGPU_FW_DIR:-$NVGPU_HOME/firmware}"
 NVGPU_ICD="${NVGPU_ICD:-/usr/local/share/vulkan/icd.d/nouveau_icd.json}"
@@ -17,6 +17,8 @@ NVGPU_THUNK_ICD="${NVGPU_THUNK_ICD:-$NVGPU_SHARE/nouveau_thunk_icd.x86_64.json}"
 NVGPU_KEXT="/Library/Extensions/NVGPUDirect.kext"
 NVGPU_BROKER_SOCK="${NVGPU_BROKER_SOCK:-/tmp/nvgpu_rtx5070.sock}"
 NVK_VKD_SOCK="${NVK_VKD_SOCK:-/tmp/nvk_vkd.sock}"
+NVGPU_COMPUTE_SOCK="${NVGPU_COMPUTE_SOCK:-/tmp/nvgpu_compute.sock}"
+NVGPU_COMPUTE_DISK="${NVGPU_COMPUTE_DISK:-$HOME/Library/Application Support/NVGPU/compute-rootfs.ext4}"
 NVGPU_SETTINGS="${NVGPU_SETTINGS:-$HOME/.config/nvgpu/settings.conf}"
 
 # Populated by resolve_wrapper_layout / auto_detect_steam_wrapper
@@ -31,24 +33,38 @@ usage() {
     cat <<'EOF'
 Usage: nvgpu <command> [options]
 
-Commands:
-  doctor                  Check SIP, kext, eGPU hardware, GSP firmware, Linux VM, Steam, and ICDs
+Gaming & System Commands:
+  doctor                  Check SIP, kext, eGPU hardware, GSP firmware, Linux VM, CUDA libs, Steam
   detect-steam            Show auto-detected Wine Steam wrapper and installed games
   setup [opts]            Download & extract NVIDIA 620.85.02 GSP firmware + Linux VM runtime (sudo)
-  status                  Show connected GPU status and active nv-vm / nvgpu-brokerd sessions
-  run -- <cmd> [args...]  Run a native macOS Vulkan/compute command on the eGPU (nvgpu-brokerd)
+  status                  Show connected GPU mode (Idle / Gaming / Compute / Bare-Metal) and telemetry
+  run -- <cmd> [args...]  Run a native macOS Vulkan/bare-metal CUDA command on the eGPU (nvgpu-brokerd)
   run --steam [args...]   Launch auto-detected Steam wrapper on the eGPU (nvidia-linux-d3d12 / nv-vm)
   run --steam-app <id>    Launch a Steam AppID on the eGPU
   run --wine <exe> [...]  Run a Windows executable in the detected Wine wrapper on the eGPU
   uninstall [--from-gui]  Safely unload and remove NVGPUDirect.kext and all NVGPU files
 
+Compute & CUDA 13 Commands (PyTorch / Triton / ComfyUI / vLLM / Bare-Metal):
+  compute init [opts]     Create persistent ext4 compute disk & install uv, zig, Python 3.12, PyTorch CUDA 13, Triton
+  compute start [opts]    Start persistent Compute nv-vm (--ram-mb N --port P --disk PATH --share DIR)
+  compute status          Show Compute VM status, RAM/disk usage, and active GPU mode
+  compute stop            Cleanly stop Compute nv-vm (SIGTERM + ext4 unmount + GSP halt)
+  python [args...]        Run Python 3.12 + PyTorch/Triton inside Compute nv-vm at current macOS cwd
+  uv [args...]            Run uv package manager inside Compute nv-vm at current macOS cwd
+  sh [args...]            Open an interactive Linux CUDA 13 shell inside Compute nv-vm at current macOS cwd
+  comfyui [args...]       Launch ComfyUI on RTX 50-series GPU (forwards http://127.0.0.1:8188)
+  jupyter [args...]       Launch JupyterLab on RTX 50-series GPU (forwards http://127.0.0.1:8888)
+  vllm [args...]          Launch vLLM OpenAI server on RTX 50-series GPU (forwards http://127.0.0.1:8000)
+  llama [args...]         Run bare-metal llama.cpp (Pillar 2 CUDA0 + Apple Metal MTL0 hybrid via nvgpu-brokerd)
+  cuda-env [--bare-metal] Print shell exports for universal libcuda.dylib (default) or bare-metal libcudart/cuBLAS
+
 Examples:
   sudo nvgpu setup
   nvgpu doctor
-  nvgpu detect-steam
+  nvgpu compute init
+  nvgpu python -c "import torch; print(torch.cuda.get_device_name(0))"
+  eval "$(nvgpu cuda-env)"
   nvgpu run --steam
-  nvgpu run -- ./my_vulkan_app
-  sudo nvgpu uninstall
 EOF
 }
 
@@ -328,6 +344,18 @@ cmd_doctor() {
         ok=0
     fi
 
+    if [[ -f "$NVGPU_LIB/libcuda.dylib" && -f "$NVGPU_LIB/libcudart.dylib" && -f "$NVGPU_LIB/libcublas.dylib" && -x "$NVGPU_BIN/nvgpu-exec" ]]; then
+        echo "CUDA 13 libs: OK (universal libcuda.dylib + bare-metal libcudart/libcublas + nvgpu-exec)"
+    else
+        echo "CUDA 13 libs: PARTIAL/MISSING (reinstall NVGPU v1.3.0 .pkg)"
+    fi
+
+    if [[ -f "$NVGPU_COMPUTE_DISK" ]]; then
+        echo "Compute disk: OK ($NVGPU_COMPUTE_DISK)"
+    else
+        echo "Compute disk: NOT INITIALIZED -> run: nvgpu compute init"
+    fi
+
     if auto_detect_steam_wrapper 1; then
         echo "Steam app:    OK ($WRAP_APP)"
     else
@@ -337,8 +365,12 @@ cmd_doctor() {
     local vm_p b_p
     vm_p="$(pgrep -x nv-vm 2>/dev/null | tr '\n' ' ' || true)"
     b_p="$(pgrep -x nvgpu-brokerd 2>/dev/null | tr '\n' ' ' || true)"
-    if [[ -n "$vm_p" || -n "$b_p" ]]; then
-        echo "Session:      ACTIVE (nv-vm=[${vm_p% }] nvgpu-brokerd=[${b_p% }]) — do NOT hot-unplug or sleep"
+    if [[ -n "$vm_p" && -S "$NVGPU_COMPUTE_SOCK" ]]; then
+        echo "Session:      ACTIVE — Compute (nv-vm pid ${vm_p% }) — do NOT hot-unplug or sleep"
+    elif [[ -n "$vm_p" ]]; then
+        echo "Session:      ACTIVE — Gaming (nv-vm pid ${vm_p% }) — do NOT hot-unplug or sleep"
+    elif [[ -n "$b_p" ]]; then
+        echo "Session:      ACTIVE — Bare-Metal CUDA/Vulkan (nvgpu-brokerd pid ${b_p% }) — do NOT hot-unplug or sleep"
     else
         echo "Session:      IDLE (safe to sleep or unplug eGPU)"
     fi
@@ -358,21 +390,208 @@ cmd_status() {
     local vm_p b_p
     vm_p="$(pgrep -x nv-vm 2>/dev/null | tr '\n' ' ' || true)"
     b_p="$(pgrep -x nvgpu-brokerd 2>/dev/null | tr '\n' ' ' || true)"
-    if [[ -n "$vm_p" ]]; then
-        echo "Linux VM (nv-vm):       RUNNING (pid ${vm_p% }) — DO NOT unplug eGPU"
+    if [[ -n "$vm_p" && -S "$NVGPU_COMPUTE_SOCK" ]]; then
+        echo "Active Mode:            Compute (nv-vm, pid ${vm_p% }) — DO NOT unplug eGPU"
+    elif [[ -n "$vm_p" ]]; then
+        echo "Active Mode:            Gaming (nv-vm, pid ${vm_p% }) — DO NOT unplug eGPU"
+    elif [[ -n "$b_p" ]]; then
+        echo "Active Mode:            Bare-Metal CUDA/Vulkan (nvgpu-brokerd, pid ${b_p% }) — DO NOT unplug eGPU"
     else
-        echo "Linux VM (nv-vm):       STOPPED"
+        echo "Active Mode:            Idle (safe to sleep or unplug eGPU)"
     fi
-    if [[ -n "$b_p" ]]; then
-        echo "Native (nvgpu-brokerd): RUNNING (pid ${b_p% }) — DO NOT unplug eGPU"
+    if [[ -f "$NVGPU_COMPUTE_DISK" ]]; then
+        echo "Compute Disk:           $NVGPU_COMPUTE_DISK"
     else
-        echo "Native (nvgpu-brokerd): STOPPED"
-    fi
-    if [[ -z "$vm_p" && -z "$b_p" ]]; then
-        echo "Safe to sleep or unplug eGPU."
+        echo "Compute Disk:           NOT INITIALIZED (run: nvgpu compute init)"
     fi
     if [[ -x "$NVGPU_BIN/nvgpu-ctl" ]]; then
         "$NVGPU_BIN/nvgpu-ctl" info || true
+    fi
+}
+
+export_vm_env() {
+    export NVGPU_FW_DIR
+    export NVGPU_VM_DIR
+    export NVGPU_BROKER_BIN="${NVGPU_BROKER_BIN:-$NVGPU_BIN/nvgpu-brokerd}"
+    export NVGPU_BROKER_SOCK
+    export NVGPU_SHADERD_BIN="${NVGPU_SHADERD_BIN:-$NVGPU_BIN/nvk-shaderd}"
+    export NVK_SHADERD_SOCK="${NVK_SHADERD_SOCK:-/tmp/nvk_shaderd.sock}"
+    export NV_VM_BIN="${NV_VM_BIN:-$NVGPU_BIN/nv-vm}"
+    export NV_VM_KERNEL="${NV_VM_KERNEL:-$NVGPU_VM_DIR/Image}"
+    export NV_VM_DTB="${NV_VM_DTB:-$NVGPU_VM_DIR/nv_vm_vkd.dtb}"
+    export NV_VM_INITRD="${NV_VM_INITRD:-$NVGPU_VM_DIR/initrd_vkd.cpio}"
+    export NV_VM_LOG="${NV_VM_LOG:-/tmp/nvvm_vkd.log}"
+    export NV_VM_COMPUTE_LOG="${NV_VM_COMPUTE_LOG:-/tmp/nvvm_compute.log}"
+    export NVGPU_EXEC_BIN="${NVGPU_EXEC_BIN:-$NVGPU_BIN/nvgpu-exec}"
+    export NVGPU_COMPUTE_SOCK
+    export NVGPU_COMPUTE_DISK
+    export NVK_VKD_SOCK
+}
+
+cmd_compute() {
+    local sub="${1:-status}"
+    shift || true
+    export_vm_env
+    case "$sub" in
+        init)
+            local boot="$NVGPU_SHARE/compute_bootstrap.py"
+            if [[ ! -f "$boot" ]]; then
+                echo "[nvgpu] Missing $boot (reinstall NVGPU v1.3.0 .pkg)." >&2
+                exit 1
+            fi
+            local disk="$NVGPU_COMPUTE_DISK" disk_gb="64" ram_mb="" skip_torch=""
+            local extra_args=()
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --disk) disk="$2"; shift 2 ;;
+                    --disk-gb) disk_gb="$2"; shift 2 ;;
+                    --ram-mb) ram_mb="$2"; shift 2 ;;
+                    --skip-torch|--no-torch) skip_torch="--skip-torch"; shift ;;
+                    --extra-pkg) extra_args+=("--extra-pkg" "$2"); shift 2 ;;
+                    *) echo "Unknown compute init option: $1" >&2; exit 2 ;;
+                esac
+            done
+            # Step 1: Create sparse ext4 image on host BEFORE booting compute VM
+            python3 "$boot" --disk "$disk" --disk-gb "$disk_gb" --disk-only
+            # Step 2: Start compute VM (if not already running), bootstrap /opt/nvgpu, and halt cleanly if we started it
+            local started_here=0
+            if ! [[ -S "$NVGPU_COMPUTE_SOCK" ]] || ! "$NVGPU_EXEC_BIN" --sock "$NVGPU_COMPUTE_SOCK" --status >/dev/null 2>&1; then
+                local start_opts=("--disk" "$disk")
+                [[ -n "$ram_mb" ]] && start_opts+=("--ram-mb" "$ram_mb")
+                python3 "$NVGPU_SHARE/nvgpu_session.py" --compute-start "${start_opts[@]}"
+                started_here=1
+            fi
+            local rc=0
+            python3 "$boot" --exec-bin "$NVGPU_EXEC_BIN" --sock "$NVGPU_COMPUTE_SOCK" \
+                --disk "$disk" --disk-gb "$disk_gb" ${skip_torch:+$skip_torch} "${extra_args[@]}" || rc=$?
+            if [[ "$started_here" == "1" ]]; then
+                python3 "$NVGPU_SHARE/nvgpu_session.py" --compute-stop || true
+            fi
+            return "$rc"
+            ;;
+        start)
+            exec python3 "$NVGPU_SHARE/nvgpu_session.py" --compute-start "$@"
+            ;;
+        stop)
+            exec python3 "$NVGPU_SHARE/nvgpu_session.py" --compute-stop
+            ;;
+        status)
+            exec python3 "$NVGPU_SHARE/nvgpu_session.py" --compute-status
+            ;;
+        *)
+            echo "Usage: nvgpu compute <init|start|status|stop> [options]" >&2
+            exit 2
+            ;;
+    esac
+}
+
+cmd_compute_guest_cmd() {
+    local extra_port="$1"
+    shift
+    export_vm_env
+    local opts=()
+    [[ -n "$extra_port" ]] && opts+=("--port" "$extra_port")
+    exec python3 "$NVGPU_SHARE/nvgpu_session.py" --compute-exec "${opts[@]}" -- "$@"
+}
+
+cmd_python() {
+    export_vm_env
+    exec python3 "$NVGPU_SHARE/nvgpu_session.py" --compute-exec -- \
+        /bin/sh -c 'if [ -x /opt/nvgpu/venv/bin/python ]; then exec /opt/nvgpu/venv/bin/python "$@"; else echo "[nvgpu] Compute runtime not initialized. Run: nvgpu compute init" >&2; exit 1; fi' -- "$@"
+}
+
+cmd_uv() {
+    export_vm_env
+    exec python3 "$NVGPU_SHARE/nvgpu_session.py" --compute-exec -- \
+        /bin/sh -c 'export UV_PYTHON_INSTALL_DIR=/opt/nvgpu/python UV_CACHE_DIR=/opt/nvgpu/cache/uv VIRTUAL_ENV=/opt/nvgpu/venv PATH="/opt/nvgpu/venv/bin:/opt/nvgpu/bin:$PATH"; if [ -x /opt/nvgpu/bin/uv ]; then exec /opt/nvgpu/bin/uv "$@"; else echo "[nvgpu] Compute runtime not initialized. Run: nvgpu compute init" >&2; exit 1; fi' -- "$@"
+}
+
+cmd_sh() {
+    export_vm_env
+    if [[ $# -eq 0 ]]; then
+        exec python3 "$NVGPU_SHARE/nvgpu_session.py" --compute-exec -- /bin/sh -i
+    else
+        exec python3 "$NVGPU_SHARE/nvgpu_session.py" --compute-exec -- /bin/sh "$@"
+    fi
+}
+
+cmd_comfyui() {
+    cmd_compute_guest_cmd "8188:8188" /bin/sh -c '
+        if [ -f ./main.py ]; then
+            exec /opt/nvgpu/venv/bin/python ./main.py --listen 0.0.0.0 --port 8188 "$@"
+        elif [ -f /opt/nvgpu/apps/ComfyUI/main.py ]; then
+            cd /opt/nvgpu/apps/ComfyUI && exec /opt/nvgpu/venv/bin/python ./main.py --listen 0.0.0.0 --port 8188 "$@"
+        else
+            echo "[nvgpu] ComfyUI not found in current directory (./main.py) or /opt/nvgpu/apps/ComfyUI." >&2
+            echo "[nvgpu] Clone ComfyUI on macOS, cd into it, install requirements with: nvgpu uv pip install -r requirements.txt" >&2
+            echo "[nvgpu] Then run: nvgpu comfyui  (available at http://127.0.0.1:8188)" >&2
+            exit 1
+        fi
+    ' -- "$@"
+}
+
+cmd_jupyter() {
+    cmd_compute_guest_cmd "8888:8888" /bin/sh -c '
+        if [ -x /opt/nvgpu/venv/bin/jupyter ]; then
+            echo "[nvgpu] JupyterLab starting -> http://127.0.0.1:8888"
+            exec /opt/nvgpu/venv/bin/jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root "$@"
+        else
+            echo "[nvgpu] JupyterLab is not installed yet. Install it with:" >&2
+            echo "  nvgpu uv pip install jupyterlab" >&2
+            exit 1
+        fi
+    ' -- "$@"
+}
+
+cmd_vllm() {
+    cmd_compute_guest_cmd "8000:8000" /bin/sh -c '
+        if [ -x /opt/nvgpu/venv/bin/vllm ]; then
+            echo "[nvgpu] vLLM server starting -> http://127.0.0.1:8000"
+            exec /opt/nvgpu/venv/bin/vllm "$@"
+        else
+            echo "[nvgpu] vLLM is not installed yet. Install it with:" >&2
+            echo "  nvgpu uv pip install vllm" >&2
+            exit 1
+        fi
+    ' -- "$@"
+}
+
+cmd_llama() {
+    export_vm_env
+    local llama_bin="${NVGPU_LLAMA_BIN:-}"
+    if [[ -z "$llama_bin" ]]; then
+        for cand in "$NVGPU_BIN/llama-cli" "$NVGPU_BIN/llama-server" "$(command -v llama-cli 2>/dev/null || true)" "$(command -v llama-server 2>/dev/null || true)"; do
+            if [[ -n "$cand" && -x "$cand" ]]; then
+                llama_bin="$cand"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$llama_bin" || ! -x "$llama_bin" ]]; then
+        echo "[nvgpu] llama-cli / llama-server binary not found." >&2
+        echo "[nvgpu] Build llama.cpp with -DGGML_CUDA=ON -DGGML_METAL=ON against $NVGPU_LIB or set NVGPU_LLAMA_BIN=/path/to/llama-cli." >&2
+        exit 1
+    fi
+    export NVGPU_SESSION_MODE="native"
+    export DYLD_LIBRARY_PATH="$NVGPU_LIB${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+    export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+    exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$llama_bin" "$@"
+}
+
+cmd_cuda_env() {
+    local bare=0
+    if [[ "${1:-}" == "--bare-metal" ]]; then
+        bare=1
+    fi
+    echo "export DYLD_LIBRARY_PATH=\"$NVGPU_LIB\${DYLD_LIBRARY_PATH:+:\$DYLD_LIBRARY_PATH}\""
+    echo "export DYLD_FALLBACK_LIBRARY_PATH=\"$NVGPU_LIB:/usr/lib\${DYLD_FALLBACK_LIBRARY_PATH:+:\$DYLD_FALLBACK_LIBRARY_PATH}\""
+    if [[ "$bare" == "1" ]]; then
+        echo "export NVGPU_BROKER_SOCK=\"$NVGPU_BROKER_SOCK\""
+        echo "# Bare-metal Pillar 2: libcudart.dylib + libcublas.dylib + libcublasLt.dylib -> nvgpu-brokerd"
+    else
+        echo "export NVGPU_LIBCUDA_PATH=\"$NVGPU_LIB/libcuda.dylib\""
+        echo "export NVK_VKD_SOCK=\"$NVK_VKD_SOCK\""
+        echo "# Unified Pillar 3: universal libcuda.dylib (arm64 + x86_64) -> nv-vm NVIDIA libcuda.so.1"
     fi
 }
 
@@ -388,18 +607,7 @@ cmd_run() {
         exit 2
     fi
 
-    export NVGPU_FW_DIR
-    export NVGPU_VM_DIR
-    export NVGPU_BROKER_BIN="$NVGPU_BIN/nvgpu-brokerd"
-    export NVGPU_BROKER_SOCK
-    export NVGPU_SHADERD_BIN="$NVGPU_BIN/nvk-shaderd"
-    export NVK_SHADERD_SOCK="${NVK_SHADERD_SOCK:-/tmp/nvk_shaderd.sock}"
-    export NV_VM_BIN="${NV_VM_BIN:-$NVGPU_BIN/nv-vm}"
-    export NV_VM_KERNEL="${NV_VM_KERNEL:-$NVGPU_VM_DIR/Image}"
-    export NV_VM_DTB="${NV_VM_DTB:-$NVGPU_VM_DIR/nv_vm_vkd.dtb}"
-    export NV_VM_INITRD="${NV_VM_INITRD:-$NVGPU_VM_DIR/initrd_vkd.cpio}"
-    export NV_VM_LOG="${NV_VM_LOG:-/tmp/nvvm_vkd.log}"
-    export NVK_VKD_SOCK
+    export_vm_env
 
     local mode="$1"
     if [[ "$mode" == "--" ]]; then
@@ -582,6 +790,7 @@ PY
     local win_dll_x64="Z:${dll_root//\//\\}\\x86_64-windows"
     export WINEPATH="${WINEPATH:+${WINEPATH};}${win_dll_x64}"
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}nvcuda=b"
+    export NVGPU_LIBCUDA_PATH="${NVGPU_LIBCUDA_PATH:-$NVGPU_LIB/libcuda.dylib}"
 
     export DXVK_STATE_CACHE_PATH="${DXVK_STATE_CACHE_PATH:-$cache_base/dxvk-cache}"
     mkdir -p "$DXVK_STATE_CACHE_PATH"
@@ -677,6 +886,15 @@ case "${1:-}" in
     status)       shift; cmd_status "$@" ;;
     setup)        shift; cmd_setup "$@" ;;
     run)          shift; cmd_run "$@" ;;
+    compute)      shift; cmd_compute "$@" ;;
+    python)       shift; cmd_python "$@" ;;
+    uv)           shift; cmd_uv "$@" ;;
+    sh)           shift; cmd_sh "$@" ;;
+    comfyui)      shift; cmd_comfyui "$@" ;;
+    jupyter)      shift; cmd_jupyter "$@" ;;
+    vllm)         shift; cmd_vllm "$@" ;;
+    llama)        shift; cmd_llama "$@" ;;
+    cuda-env)     shift; cmd_cuda_env "$@" ;;
     uninstall)    shift; cmd_uninstall "$@" ;;
     -h|--help|"") usage ;;
     *)

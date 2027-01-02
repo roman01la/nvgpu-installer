@@ -11,7 +11,7 @@ NVLINUX_REPO="${NVLINUX_REPO:-$SCRATCH_DIR/nvidia-linux-icd}"
 MESA_REPO="${MESA_REPO:-$SCRATCH_DIR/mesa-nvk-macos}"
 WINSTACK_REPO="${WINSTACK_REPO:-$SCRATCH_DIR/win-stack}"
 
-VERSION="${NVGPU_PKG_VERSION:-1.2.7}"
+VERSION="${NVGPU_PKG_VERSION:-1.3.0}"
 OUT_DIR="$ROOT/dist"
 
 INCLUDE_PROPRIETARY=0
@@ -41,11 +41,18 @@ LIBNVGPUDIRECT="$NVGPU_REPO/build/libnvgpudirect.dylib"
 NVGPU_CTL="$NVGPU_REPO/build/nvgpu-ctl"
 LIBNVGPU_COMPUTE="$NVGPU_REPO/compute/build/libnvgpu_compute.dylib"
 BROKERD="$NVGPU_REPO/compute/build/nvgpu-brokerd"
+LIBCUDART="$NVGPU_REPO/compute/build/cuda/libcudart.dylib"
+LIBCUBLAS="$NVGPU_REPO/compute/build/cuda/libcublas.dylib"
+LIBCUBLASLT="$NVGPU_REPO/compute/build/cuda/libcublasLt.dylib"
 LIBVULKAN_NVK="$MESA_REPO/build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib"
 SHADERD="$MESA_REPO/build-macos/src/nouveau/vulkan/nvk-shaderd"
 
 NV_VM_BIN="$NVLINUX_REPO/build/nv-vm"
+NVGPU_EXEC_BIN="$NVLINUX_REPO/build/nvgpu-exec"
+NVGPU_GUESTD_BIN="$NVLINUX_REPO/build/nvgpu-guestd"
 NVIDIA_VKD_BIN="$NVLINUX_REPO/build/nvidia-vkd"
+LIBCUDA_UNIVERSAL="$NVLINUX_REPO/build/libcuda.dylib"
+COMPUTE_BOOTSTRAP="$NVLINUX_REPO/vm/compute_bootstrap.py"
 NV_VM_DTB="$NVLINUX_REPO/build/nv_vm_vkd.dtb"
 NV_VM_KERNEL="$NVLINUX_REPO/linux-guest/kernel/Image"
 NV_VM_ROOTFS="$NVLINUX_REPO/linux-guest/rootfs"
@@ -62,8 +69,10 @@ SPIRV_ARM64="${SPIRV_ARM64:-/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dyl
 
 for req in \
     "$LIBNVGPUDIRECT" "$NVGPU_CTL" "$LIBNVGPU_COMPUTE" "$BROKERD" \
+    "$LIBCUDART" "$LIBCUBLAS" "$LIBCUBLASLT" \
     "$LIBVULKAN_NVK" "$SHADERD" \
-    "$NV_VM_BIN" "$NVIDIA_VKD_BIN" "$NV_VM_DTB" "$NV_VM_KERNEL" \
+    "$NV_VM_BIN" "$NVGPU_EXEC_BIN" "$NVGPU_GUESTD_BIN" "$NVIDIA_VKD_BIN" "$LIBCUDA_UNIVERSAL" "$COMPUTE_BOOTSTRAP" \
+    "$NV_VM_DTB" "$NV_VM_KERNEL" \
     "$THUNK_DYLIB" "$HAGS_DYLIB" \
     "$CX26_SRC/bin/wineserver" \
     "$CX26_SRC/lib/wine/x86_64-unix/wine" \
@@ -123,16 +132,22 @@ STAGED_PLIST="$STAGED_KEXT/Contents/Info.plist"
     "$STAGED_PLIST"
 codesign -f -s - "$STAGED_KEXT"
 
-# 2. Stage Runtime binaries, Universal libraries, Linux VM (nv-vm), CLI, and vendored deps
-echo "==> Staging Universal NVK + GSP-RM + ARM64 Linux VM (nv-vm) Runtime"
+# 2. Stage Runtime binaries, Universal libraries, Linux VM (nv-vm), CUDA 13 compute stack, CLI, and vendored deps
+echo "==> Staging Universal NVK + GSP-RM + CUDA 13 (libcuda + bare-metal libcudart/cuBLAS) + ARM64 Linux VM (nv-vm) Runtime"
 RT_HOME="$STAGE/runtime_root/Library/Application Support/NVGPU"
 cp "$BROKERD" "$RT_HOME/bin/nvgpu-brokerd"
 cp "$NVGPU_CTL" "$RT_HOME/bin/nvgpu-ctl"
 cp "$SHADERD" "$RT_HOME/bin/nvk-shaderd"
 cp "$NV_VM_BIN" "$RT_HOME/bin/nv-vm"
+cp "$NVGPU_EXEC_BIN" "$RT_HOME/bin/nvgpu-exec"
 cp "$LIBNVGPUDIRECT" "$RT_HOME/lib/libnvgpudirect.dylib"
 cp "$LIBNVGPU_COMPUTE" "$RT_HOME/lib/libnvgpu_compute.dylib"
 cp "$LIBVULKAN_NVK" "$RT_HOME/lib/libvulkan_nouveau.dylib"
+cp "$LIBCUDA_UNIVERSAL" "$RT_HOME/lib/libcuda.dylib"
+ln -sfn "libcuda.dylib" "$RT_HOME/lib/libcuda.1.dylib"
+cp "$LIBCUDART" "$RT_HOME/lib/libcudart.dylib"
+cp "$LIBCUBLAS" "$RT_HOME/lib/libcublas.dylib"
+cp "$LIBCUBLASLT" "$RT_HOME/lib/libcublasLt.dylib"
 
 # Build universal libzstd.1.dylib and vendor libSPIRV-Tools.dylib
 lipo -create "$ZSTD_ARM64" "$ZSTD_X64" -output "$RT_HOME/lib/libzstd.1.dylib"
@@ -146,6 +161,10 @@ install_name_tool -id "@rpath/libSPIRV-Tools.dylib" "$RT_HOME/lib/libSPIRV-Tools
 install_name_tool -id "@rpath/libnvgpudirect.dylib" "$RT_HOME/lib/libnvgpudirect.dylib"
 install_name_tool -id "@rpath/libnvgpu_compute.dylib" "$RT_HOME/lib/libnvgpu_compute.dylib"
 install_name_tool -id "@rpath/libvulkan_nouveau.dylib" "$RT_HOME/lib/libvulkan_nouveau.dylib"
+install_name_tool -id "@rpath/libcuda.dylib" "$RT_HOME/lib/libcuda.dylib"
+install_name_tool -id "@rpath/libcudart.dylib" "$RT_HOME/lib/libcudart.dylib"
+install_name_tool -id "@rpath/libcublas.dylib" "$RT_HOME/lib/libcublas.dylib"
+install_name_tool -id "@rpath/libcublasLt.dylib" "$RT_HOME/lib/libcublasLt.dylib"
 
 install_name_tool \
     -change "/opt/homebrew/opt/zstd/lib/libzstd.1.dylib" "@loader_path/libzstd.1.dylib" \
@@ -159,6 +178,21 @@ install_name_tool \
     "$RT_HOME/lib/libnvgpu_compute.dylib"
 
 install_name_tool \
+    -change "/opt/homebrew/opt/zstd/lib/libzstd.1.dylib" "@loader_path/libzstd.1.dylib" \
+    -change "/usr/local/opt/zstd/lib/libzstd.1.dylib" "@loader_path/libzstd.1.dylib" \
+    -change "@rpath/libnvgpu_compute.dylib" "@loader_path/libnvgpu_compute.dylib" \
+    "$RT_HOME/lib/libcudart.dylib"
+
+install_name_tool \
+    -change "@rpath/libcudart.dylib" "@loader_path/libcudart.dylib" \
+    "$RT_HOME/lib/libcublas.dylib"
+
+install_name_tool \
+    -change "@rpath/libcublas.dylib" "@loader_path/libcublas.dylib" \
+    -change "@rpath/libcudart.dylib" "@loader_path/libcudart.dylib" \
+    "$RT_HOME/lib/libcublasLt.dylib"
+
+install_name_tool \
     -change "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dylib" "@executable_path/../lib/libSPIRV-Tools.dylib" \
     "$RT_HOME/bin/nvk-shaderd"
 
@@ -168,7 +202,8 @@ install_name_tool \
     "$RT_HOME/bin/nvgpu-brokerd"
 
 # Re-sign modified Mach-O files; nv-vm MUST preserve com.apple.security.hypervisor!
-for bin in "$RT_HOME/lib/"*.dylib "$RT_HOME/bin/nvgpu-brokerd" "$RT_HOME/bin/nvgpu-ctl" "$RT_HOME/bin/nvk-shaderd"; do
+for bin in "$RT_HOME/lib/"*.dylib "$RT_HOME/bin/nvgpu-brokerd" "$RT_HOME/bin/nvgpu-ctl" "$RT_HOME/bin/nvk-shaderd" "$RT_HOME/bin/nvgpu-exec"; do
+    [[ -L "$bin" ]] && continue
     codesign -f -s - "$bin"
 done
 
@@ -206,13 +241,34 @@ rootfs = proj / "linux-guest" / "rootfs"
 vendor = proj / "vendor" / "nv620"
 modules = proj / "linux-guest" / "modules"
 guest_vkd = proj / "build" / "nvidia-vkd"
+guest_computed = proj / "build" / "nvgpu-guestd"
 
 cb = bi.CpioBuilder(raw_cpio)
 for d in ("bin", "sbin", "dev", "proc", "sys", "tmp", "lib", "lib/aarch64-linux-gnu",
-          "lib/modules", "lib/modules/deps", "lib/firmware/nvidia/620.85.02",
+          "lib/modules", "lib/modules/deps", "lib/modules/compute",
+          "lib/firmware/nvidia/620.85.02",
           "usr", "usr/bin", "usr/lib", "usr/lib/aarch64-linux-gnu",
           "usr/share/glvnd/egl_vendor.d", "etc"):
     cb.add_dir(d)
+
+cb.add_file("etc/hosts", b"127.0.0.1 localhost nvgpu-vm\n::1 localhost\n", 0o644)
+cb.add_file("etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n", 0o644)
+cb.add_file("etc/group", b"root:x:0:\n", 0o644)
+cb.add_file("etc/nsswitch.conf", b"passwd: files\ngroup: files\nhosts: files dns\n", 0o644)
+cb.add_file("sbin/ldconfig", b"""#!/bin/sh
+if [ "$1" = "-p" ]; then
+    echo "libs in cache:"
+    for d in /usr/lib/aarch64-linux-gnu /lib/aarch64-linux-gnu /opt/nvgpu/lib; do
+        [ -d "$d" ] || continue
+        for f in "$d"/*.so*; do
+            [ -e "$f" ] || continue
+            b=$(/bin/busybox basename "$f")
+            printf '\\t%s (libc6,AArch64) => %s\\n' "$b" "$f"
+        done
+    done
+fi
+exit 0
+""", 0o755)
 
 cb.add_tree(rootfs)
 
@@ -235,7 +291,7 @@ for oss_so in ("libEGL.so.1.1.0", "libGLdispatch.so.0"):
 if (vendor / "libEGL.so.1.1.0").is_file():
     cb.add_symlink("usr/lib/aarch64-linux-gnu/libEGL.so.1", "libEGL.so.1.1.0")
 
-# Open-source / dual-licensed kernel modules
+# Open-source / dual-licensed kernel modules (base + compute ext4/virtio_blk)
 for ko in ("nvbridge.ko", "nvidia.ko", "nvidia-uvm.ko"):
     p = modules / ko
     if p.is_file():
@@ -244,8 +300,14 @@ deps_dir = modules / "deps"
 if deps_dir.is_dir():
     for dep in sorted(deps_dir.glob("*.ko")):
         cb.add_file(f"lib/modules/deps/{dep.name}", dep.read_bytes(), 0o644)
+compute_dir = modules / "compute"
+if compute_dir.is_dir():
+    for cm in sorted(compute_dir.glob("*.ko")):
+        cb.add_file(f"lib/modules/compute/{cm.name}", cm.read_bytes(), 0o644)
 
 cb.add_file("bin/nvidia-vkd", guest_vkd.read_bytes(), 0o755)
+if guest_computed.is_file():
+    cb.add_file("bin/nvgpu-guestd", guest_computed.read_bytes(), 0o755)
 cb.add_file("init", bi.INIT_VKD_DAEMON, 0o755)
 cb.finish()
 
@@ -268,15 +330,17 @@ cat > "$STAGE/runtime_root/usr/local/share/vulkan/icd.d/nouveau_icd.json" <<'EOF
 EOF
 cp "$STAGE/runtime_root/usr/local/share/vulkan/icd.d/nouveau_icd.json" "$RT_HOME/share/nouveau_icd.json"
 
-# CLI, firmware+VM fetcher, session supervisor, and double-clickable rollback script
+# CLI, firmware+VM fetcher, session supervisor, compute bootstrapper, and double-clickable rollback script
 cp "$ROOT/scripts/nvgpu" "$STAGE/runtime_root/usr/local/bin/nvgpu"
 cp "$ROOT/scripts/nvgpu_firmware.py" "$RT_HOME/share/nvgpu_firmware.py"
 cp "$ROOT/scripts/nvgpu_session.py" "$RT_HOME/share/nvgpu_session.py"
+cp "$COMPUTE_BOOTSTRAP" "$RT_HOME/share/compute_bootstrap.py"
 cp "$ROOT/scripts/Uninstall NVGPU.command" "$RT_HOME/Uninstall NVGPU.command"
 cp "$ROOT/README.md" "$RT_HOME/share/README.md"
 chmod 755 "$STAGE/runtime_root/usr/local/bin/nvgpu" \
           "$RT_HOME/share/nvgpu_firmware.py" \
           "$RT_HOME/share/nvgpu_session.py" \
+          "$RT_HOME/share/compute_bootstrap.py" \
           "$RT_HOME/Uninstall NVGPU.command"
 
 if [[ "$INCLUDE_PROPRIETARY" == "1" ]]; then
@@ -379,9 +443,6 @@ for so in d3d12core.so nvcuda.so; do
     fi
 done
 if [[ -f "$WINE_HOME/wine-dlls/x86_64-unix/nvcuda.so" ]]; then
-    install_name_tool \
-        -change "@rpath/libnvgpu_compute.dylib" "/Library/Application Support/NVGPU/lib/libnvgpu_compute.dylib" \
-        "$WINE_HOME/wine-dlls/x86_64-unix/nvcuda.so"
     codesign -f -s - "$WINE_HOME/wine-dlls/x86_64-unix/nvcuda.so"
 fi
 if [[ -f "$WINE_HOME/wine-dlls/x86_64-unix/d3d12core.so" ]]; then
