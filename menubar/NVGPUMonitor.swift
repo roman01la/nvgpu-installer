@@ -71,15 +71,26 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hudShmPtr: UnsafeMutableRawPointer?
     private var hudShmSize: Int = 0
     private var hudActiveIncremented = false
+    private var prevPsoCompiledTotal: UInt32?
+    private var psoCompilingHoldUntil: Date?
+    private var isPsoCurrentlyCompiling = false
+    private var baseActiveStatusHeader: String?
     private var startingClearWork: DispatchWorkItem?
     private var bootCrashPausedAutoStart = false
     private var lastProblem: ProblemReport?
     private var kextProblem: ProblemReport?
     private var isMenuCurrentlyOpen = false
 
+    private let mainMenuFixedWidth: CGFloat = 336.0
+    private let subMenuFixedWidth: CGFloat = 268.0
+    private lazy var calibratedMainChromePad: CGFloat = measureMenuChromePad(hasState: true, hasKeyEq: true, hasSubmenu: true)
+    private lazy var calibratedSubChromePad: CGFloat = measureMenuChromePad(hasState: true, hasKeyEq: false, hasSubmenu: false)
+    private lazy var calibratedNestedSubChromePad: CGFloat = measureMenuChromePad(hasState: true, hasKeyEq: false, hasSubmenu: true)
+
     private let statusHeaderItem = NSMenuItem(title: "Checking eGPU status…", action: nil, keyEquivalent: "")
     private let hwDetailItem = NSMenuItem(title: "Hardware: —", action: nil, keyEquivalent: "")
     private let telemetryDetailItem = NSMenuItem(title: "Telemetry: —", action: nil, keyEquivalent: "")
+    private let shaderDetailItem = NSMenuItem(title: "Shaders: —", action: nil, keyEquivalent: "")
     private let inUseDetailItem = NSMenuItem(title: "In use by —", action: nil, keyEquivalent: "")
     private let fwDetailItem = NSMenuItem(title: "Runtime: —", action: nil, keyEquivalent: "")
     private let kextNoticeItem = NSMenuItem(title: "Restart Mac to finish NVGPUDirect.kext update", action: nil, keyEquivalent: "")
@@ -386,7 +397,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "off":  upLabel = "Off"
         default:     upLabel = "Auto"
         }
-        upscaleMenuItem.title = "MetalFX Upscaling: \(upLabel)"
+        setMenuTitle(upscaleMenuItem, "MetalFX Upscaling: \(upLabel)")
         for (val, item) in upscaleItems { item.state = (up == val) ? .on : .off }
         for (val, item) in casItems { item.state = (cas == val) ? .on : .off }
 
@@ -396,7 +407,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "off": fgLabel = "Off"
         default:    fgLabel = "Auto"
         }
-        fgMenuItem.title = "Laptop Frame Generation: \(fgLabel)"
+        setMenuTitle(fgMenuItem, "Laptop Frame Generation: \(fgLabel)")
         for (val, item) in fgItems { item.state = (fg == val) ? .on : .off }
 
         let hudLabel: String
@@ -407,7 +418,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "br": hudLabel = "Bottom-Right"
         default:   hudLabel = "Off"
         }
-        hudMenuItem.title = "Performance Overlay (HUD): \(hudLabel)"
+        setMenuTitle(hudMenuItem, "Performance Overlay: \(hudLabel)", tooltip: "Performance Overlay (HUD): \(hudLabel)")
         for (val, item) in hudItems { item.state = (hud == val) ? .on : .off }
 
         autoUpdateItem.state = isAutoUpdateEnabled() ? .on : .off
@@ -416,13 +427,13 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func syncUpdateMenuItemTitle() {
         if isCheckingOrInstallingUpdate {
-            checkUpdatesItem.title = "Updating NVGPU…"
+            setMenuTitle(checkUpdatesItem, "Updating NVGPU…")
             checkUpdatesItem.isEnabled = false
         } else if let rel = availableUpdate {
-            checkUpdatesItem.title = "Update Available (v\(rel.version)) — Install…"
+            setMenuTitle(checkUpdatesItem, "Update Available (v\(rel.version)) — Install…")
             checkUpdatesItem.isEnabled = !isInstallingRuntime
         } else {
-            checkUpdatesItem.title = "Check for Updates… (v\(currentAppVersion))"
+            setMenuTitle(checkUpdatesItem, "Check for Updates… (v\(currentAppVersion))")
             checkUpdatesItem.isEnabled = !isInstallingRuntime
         }
     }
@@ -629,26 +640,31 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func rebuildSteamMenus() {
         let busy = isInstallingRuntime || isCheckingOrInstallingUpdate
         if let w = activeWrapper, w.steamExe != nil {
-            launchSteamItem.title = "Launch Steam on eGPU"
-            launchSteamItem.toolTip = w.appPath
+            setMenuTitle(launchSteamItem, "Launch Steam on eGPU", tooltip: w.appPath)
             launchSteamItem.isEnabled = !busy
         } else {
-            launchSteamItem.title = "Steam Wrapper Not Found — Select Below…"
-            launchSteamItem.toolTip = "Install Sikarugir/Kegworks Steam.app or select a wrapper under Steam Installation"
+            setMenuTitle(
+                launchSteamItem,
+                "Steam Wrapper Not Found — Select Below…",
+                tooltip: "Install Sikarugir/Kegworks Steam.app or select a wrapper under Steam Installation"
+            )
             launchSteamItem.isEnabled = false
         }
 
         launchGameSub.removeAllItems()
+        launchGameSub.minimumWidth = subMenuFixedWidth
         if activeGames.isEmpty {
             let empty = NSMenuItem(title: "No Steam Games Found", action: nil, keyEquivalent: "")
             empty.isEnabled = false
+            setMenuTitle(empty, "No Steam Games Found", menuWidth: subMenuFixedWidth)
             launchGameSub.addItem(empty)
         } else {
             for game in activeGames {
                 let gi = NSMenuItem(title: game.name, action: #selector(launchSteamGame(_:)), keyEquivalent: "")
                 gi.target = self
-                gi.representedObject = game.appid
+                gi.representedObject = [game.appid, game.name]
                 gi.isEnabled = !busy
+                setMenuTitle(gi, game.name, menuWidth: subMenuFixedWidth, tooltip: "\(game.name) (AppID \(game.appid))")
                 launchGameSub.addItem(gi)
             }
         }
@@ -656,9 +672,11 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let runExeItem = NSMenuItem(title: "Run Windows .exe on eGPU…", action: #selector(runWindowsExe), keyEquivalent: "")
         runExeItem.target = self
         runExeItem.isEnabled = !busy && activeWrapper != nil
+        setMenuTitle(runExeItem, "Run Windows .exe on eGPU…", menuWidth: subMenuFixedWidth)
         launchGameSub.addItem(runExeItem)
 
         steamInstallSub.removeAllItems()
+        steamInstallSub.minimumWidth = subMenuFixedWidth
         let savedPath = settings["steam_app"] ?? ""
         let autoTitle: String
         if let first = detectedWrappers.first {
@@ -669,6 +687,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let autoItem = NSMenuItem(title: autoTitle, action: #selector(selectAutomaticSteam), keyEquivalent: "")
         autoItem.target = self
         autoItem.state = savedPath.isEmpty ? .on : .off
+        setMenuTitle(autoItem, autoTitle, menuWidth: subMenuFixedWidth)
         steamInstallSub.addItem(autoItem)
 
         if !detectedWrappers.isEmpty {
@@ -677,29 +696,108 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let wi = NSMenuItem(title: w.displayName, action: #selector(selectSteamWrapper(_:)), keyEquivalent: "")
                 wi.target = self
                 wi.representedObject = w.appPath
-                wi.toolTip = w.appPath
                 wi.state = (savedPath == w.appPath) ? .on : .off
+                setMenuTitle(wi, w.displayName, menuWidth: subMenuFixedWidth, tooltip: w.appPath)
                 steamInstallSub.addItem(wi)
             }
         }
 
         if !savedPath.isEmpty && !detectedWrappers.contains(where: { $0.appPath == savedPath }) {
             let short = ((savedPath as NSString).lastPathComponent as NSString).deletingPathExtension
-            let customItem = NSMenuItem(title: "\(short) (Custom)", action: nil, keyEquivalent: "")
+            let customTitle = "\(short) (Custom)"
+            let customItem = NSMenuItem(title: customTitle, action: nil, keyEquivalent: "")
             customItem.state = .on
-            customItem.toolTip = savedPath
+            setMenuTitle(customItem, customTitle, menuWidth: subMenuFixedWidth, tooltip: savedPath)
             steamInstallSub.addItem(customItem)
         }
 
         steamInstallSub.addItem(NSMenuItem.separator())
         let chooseItem = NSMenuItem(title: "Choose Steam / Wine Wrapper (.app)…", action: #selector(chooseSteamWrapper), keyEquivalent: "")
         chooseItem.target = self
+        setMenuTitle(chooseItem, "Choose Steam / Wine Wrapper (.app)…", menuWidth: subMenuFixedWidth)
         steamInstallSub.addItem(chooseItem)
 
         if let w = activeWrapper {
-            steamInstallMenuItem.title = "Steam Installation: \(w.displayName)"
+            setMenuTitle(steamInstallMenuItem, "Steam Installation: \(w.displayName)", tooltip: w.appPath)
         } else {
-            steamInstallMenuItem.title = "Steam Installation: Not Found"
+            setMenuTitle(steamInstallMenuItem, "Steam Installation: Not Found")
+        }
+    }
+
+    // MARK: - Fixed-Width Menu Sizing & Truncation
+
+    private func measureMenuChromePad(hasState: Bool, hasKeyEq: Bool, hasSubmenu: Bool) -> CGFloat {
+        let probeMenu = NSMenu()
+        if hasState {
+            let st = NSMenuItem(title: "x", action: nil, keyEquivalent: "")
+            st.state = .on
+            probeMenu.addItem(st)
+        }
+        if hasKeyEq {
+            probeMenu.addItem(NSMenuItem(title: "x", action: nil, keyEquivalent: "q"))
+        }
+        let sample = String(repeating: "M", count: 24)
+        let row = NSMenuItem(title: sample, action: nil, keyEquivalent: "")
+        if hasSubmenu {
+            row.submenu = NSMenu()
+        }
+        probeMenu.addItem(row)
+        let font = NSFont.menuFont(ofSize: 0)
+        let textW = (sample as NSString).size(withAttributes: [.font: font]).width
+        let rawPad = max(36.0, probeMenu.size.width - textW)
+        return ceil(rawPad) + 4.0
+    }
+
+    private func fitMenuText(_ text: String, maxTextWidth: CGFloat, font: NSFont) -> String {
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        if (text as NSString).size(withAttributes: attrs).width <= maxTextWidth {
+            return text
+        }
+        let chars = Array(text)
+        var lo = 0
+        var hi = chars.count
+        var best = "…"
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let prefix = String(chars.prefix(mid)).trimmingCharacters(in: .whitespaces)
+            let candidate = prefix.isEmpty ? "…" : "\(prefix)…"
+            if (candidate as NSString).size(withAttributes: attrs).width <= maxTextWidth {
+                best = candidate
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return best
+    }
+
+    private func setMenuTitle(_ item: NSMenuItem, _ fullTitle: String, menuWidth: CGFloat? = nil, tooltip: String? = nil) {
+        let targetWidth = menuWidth ?? mainMenuFixedWidth
+        let chromePad: CGFloat
+        if targetWidth == mainMenuFixedWidth {
+            chromePad = calibratedMainChromePad
+        } else if item.hasSubmenu || item.submenu != nil {
+            chromePad = calibratedNestedSubChromePad
+        } else {
+            chromePad = calibratedSubChromePad
+        }
+        let font = NSFont.menuFont(ofSize: 0)
+        let fitted = fitMenuText(fullTitle, maxTextWidth: max(80.0, targetWidth - chromePad), font: font)
+        item.title = fitted
+        if let tip = tooltip {
+            item.toolTip = tip
+        } else if fitted != fullTitle {
+            item.toolTip = fullTitle
+        } else {
+            item.toolTip = nil
+        }
+    }
+
+    private func clampAllMenuItems(_ menu: NSMenu, width: CGFloat) {
+        menu.minimumWidth = width
+        for item in menu.items where !item.isSeparatorItem {
+            let existingTip = item.toolTip
+            setMenuTitle(item, item.title, menuWidth: width, tooltip: existingTip)
         }
     }
 
@@ -710,6 +808,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setStatusIcon(state: .disconnected, tooltip: "Checking eGPU status…")
 
         let menu = NSMenu()
+        menu.minimumWidth = mainMenuFixedWidth
         menu.delegate = self
         mainMenu = menu
 
@@ -717,6 +816,8 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hwDetailItem.isEnabled = false
         telemetryDetailItem.isEnabled = false
         telemetryDetailItem.isHidden = true
+        shaderDetailItem.isEnabled = false
+        shaderDetailItem.isHidden = true
         inUseDetailItem.isEnabled = false
         inUseDetailItem.isHidden = true
         fwDetailItem.isEnabled = false
@@ -729,6 +830,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(statusHeaderItem)
         menu.addItem(hwDetailItem)
         menu.addItem(telemetryDetailItem)
+        menu.addItem(shaderDetailItem)
         menu.addItem(inUseDetailItem)
         menu.addItem(fwDetailItem)
         menu.addItem(kextNoticeItem)
@@ -879,6 +981,17 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let quitItem = NSMenuItem(title: "Quit NVGPU Monitor", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+
+        clampAllMenuItems(computeProfileSub, width: subMenuFixedWidth)
+        clampAllMenuItems(computeSub, width: subMenuFixedWidth)
+        clampAllMenuItems(displayAudioSub, width: subMenuFixedWidth)
+        if let upSub = upscaleMenuItem.submenu { clampAllMenuItems(upSub, width: subMenuFixedWidth) }
+        if let fSub = fgMenuItem.submenu { clampAllMenuItems(fSub, width: subMenuFixedWidth) }
+        if let hSub = hudMenuItem.submenu { clampAllMenuItems(hSub, width: subMenuFixedWidth) }
+        clampAllMenuItems(menu, width: mainMenuFixedWidth)
+        rebuildSteamMenus()
+        syncSettingsMenuState()
+        syncLoginItemMenuState()
 
         statusItem.menu = menu
     }
@@ -1096,14 +1209,13 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func syncProblemMenuState() {
         if let kp = kextProblem {
-            kextNoticeItem.title = kp.summary
+            setMenuTitle(kextNoticeItem, kp.summary, tooltip: kp.summary)
             kextNoticeItem.isHidden = false
         } else {
             kextNoticeItem.isHidden = true
         }
         if let prob = activeProblem() {
-            whatWentWrongItem.title = "What Went Wrong…"
-            whatWentWrongItem.toolTip = prob.summary
+            setMenuTitle(whatWentWrongItem, "What Went Wrong…", tooltip: prob.summary)
             whatWentWrongItem.isHidden = false
         } else {
             whatWentWrongItem.isHidden = true
@@ -1422,9 +1534,13 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ignoredWineExes: Set<String> = [
             "services.exe", "winedevice.exe", "plugplay.exe", "rpcss.exe", "svchost.exe",
             "explorer.exe", "conhost.exe", "rundll32.exe", "reg.exe", "cmd.exe",
-            "wineboot.exe", "winemenubuilder.exe", "start.exe",
-            "steamwebhelper.exe", "steamservice.exe", "steamerrorreporter.exe",
-            "crashreporter.exe", "crs-handler.exe",
+            "wineboot.exe", "winemenubuilder.exe", "start.exe", "winecfg.exe", "wineconsole.exe", "winedbg.exe",
+            "notepad.exe", "iexplore.exe", "tabtip.exe", "wine_input_ctrl.exe",
+            "steamwebhelper.exe", "steamservice.exe", "steamerrorreporter.exe", "steamerrorreporter64.exe",
+            "gameoverlayui.exe", "gameoverlayui64.exe", "steamsysinfo.exe", "steam_monitor.exe",
+            "vulkandriverquery.exe", "vulkandriverquery64.exe", "gldriverquery.exe", "gldriverquery64.exe",
+            "crashreporter.exe", "crs-handler.exe", "unitycrashhandler64.exe", "ueprereqsetup_x64.exe",
+            "vc_redist.x64.exe", "dxsetup.exe",
         ]
 
         let (rc, out) = runShell(["/bin/ps", "-axo", "comm=,args="])
@@ -1491,6 +1607,16 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if sawSteam {
             addUnique("Steam")
+        }
+        // Collapse Unreal Engine <Game>.exe + <Game>-Win64-Shipping.exe duplicate pairs
+        let lowerSet = Set(names.map { $0.lowercased() })
+        names.removeAll { item in
+            let low = item.lowercased()
+            if low.hasSuffix("-win64-shipping.exe") {
+                let stem = String(low.dropLast("-win64-shipping.exe".count)) + ".exe"
+                return lowerSet.contains(stem)
+            }
+            return false
         }
         if names.isEmpty && isComputeMode {
             // Persistent warm Compute VM with no foreground nvgpu-exec process currently attached
@@ -1588,15 +1714,31 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         src.resume()
     }
 
-    // MARK: - Open-Menu-Only Live GPU Telemetry (nv-vm SHM & nvgpu-brokerd Probe)
+    // MARK: - Open-Menu-Only Live GPU & PSO Compilation Telemetry (nv-vm SHM & nvgpu-brokerd Probe)
+
+    private struct VmTelemetrySnapshot {
+        let displayText: String?
+        let detailTooltip: String?
+        let psoActive: UInt32
+        let psoQueued: UInt32
+        let psoCompiledTotal: UInt32
+        let psoLastMs: UInt32
+        let guestMonoMs: UInt32
+    }
 
     private func startOpenMenuTelemetry() {
         stopOpenMenuTelemetry()
+        prevPsoCompiledTotal = nil
+        psoCompilingHoldUntil = nil
         sampleOpenMenuTelemetry()
-        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self = self, self.isMenuCurrentlyOpen else { return }
+            self.sampleOpenMenuTelemetry()
+        }
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.sampleOpenMenuTelemetry()
         }
-        timer.tolerance = 0.25
+        timer.tolerance = 0.2
         RunLoop.main.add(timer, forMode: .common)
         openMenuTelemetryTimer = timer
     }
@@ -1604,6 +1746,8 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func stopOpenMenuTelemetry() {
         openMenuTelemetryTimer?.invalidate()
         openMenuTelemetryTimer = nil
+        prevPsoCompiledTotal = nil
+        psoCompilingHoldUntil = nil
         detachVmHudShm()
     }
 
@@ -1729,49 +1873,80 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return ptr
     }
 
-    private func readVmTelemetryString() -> String? {
+    private func readVmTelemetrySnapshot() -> VmTelemetrySnapshot? {
         guard let ptr = attachVmHudShmIfNeeded() else { return nil }
         let base = ptr.advanced(by: 0x1000)
         let magic = base.load(fromByteOffset: 0, as: UInt32.self)
         guard magic == 0x4E564844 else { return nil }
 
         var util: UInt32 = 0
+        var memUtil: UInt32 = 0
         var tempC: UInt32 = 0
         var powerMw: UInt32 = 0
         var gpcMhz: UInt32 = 0
         var vramUsed: UInt32 = 0
         var vramTotal: UInt32 = 0
+        var gartUsed: UInt32 = 0
 
         for _ in 0..<4 {
             let s1 = base.load(fromByteOffset: 4, as: UInt32.self)
             if (s1 & 1) != 0 { continue }
             util = base.load(fromByteOffset: 12, as: UInt32.self)
+            memUtil = base.load(fromByteOffset: 16, as: UInt32.self)
             tempC = base.load(fromByteOffset: 20, as: UInt32.self)
             powerMw = base.load(fromByteOffset: 24, as: UInt32.self)
             gpcMhz = base.load(fromByteOffset: 28, as: UInt32.self)
             vramUsed = base.load(fromByteOffset: 36, as: UInt32.self)
             vramTotal = base.load(fromByteOffset: 40, as: UInt32.self)
+            gartUsed = base.load(fromByteOffset: 44, as: UInt32.self)
             let s2 = base.load(fromByteOffset: 4, as: UInt32.self)
             if s1 == s2 { break }
         }
 
-        var parts: [String] = []
+        let psoActive = base.load(fromByteOffset: 128, as: UInt32.self)
+        let psoQueued = base.load(fromByteOffset: 132, as: UInt32.self)
+        let psoCompiledTotal = base.load(fromByteOffset: 136, as: UInt32.self)
+        let psoLastMs = base.load(fromByteOffset: 140, as: UInt32.self)
+        let guestMonoMs = base.load(fromByteOffset: 144, as: UInt32.self)
+
+        var shortParts: [String] = []
+        var fullParts: [String] = []
         if tempC > 0 || powerMw > 0 || gpcMhz > 0 {
-            parts.append("\(util)%")
+            shortParts.append("\(util)%")
+            fullParts.append("GPU \(util)% (Mem \(memUtil)%)")
             if tempC > 0 && tempC < 130 {
-                parts.append("\(tempC) °C")
+                shortParts.append("\(tempC)°C")
+                fullParts.append("\(tempC) °C")
             }
             if powerMw > 0 {
-                parts.append(String(format: "%.0f W", Double(powerMw) / 1000.0))
+                let watts = String(format: "%.0fW", Double(powerMw) / 1000.0)
+                shortParts.append(watts)
+                fullParts.append(String(format: "%.0f W", Double(powerMw) / 1000.0))
             }
             if gpcMhz > 0 {
-                parts.append("\(gpcMhz) MHz")
+                fullParts.append("\(gpcMhz) MHz")
             }
         }
         if vramTotal > 0 {
-            parts.append("\(vramUsed) / \(vramTotal) MB VRAM")
+            let usedGB = Double(vramUsed) / 1024.0
+            let totalGB = Double(vramTotal) / 1024.0
+            shortParts.append(String(format: "%.1f/%.0f GB", usedGB, totalGB))
+            fullParts.append("\(vramUsed) / \(vramTotal) MB VRAM")
         }
-        return parts.isEmpty ? nil : "Telemetry: " + parts.joined(separator: " · ")
+        if gartUsed > 0 {
+            fullParts.append("\(gartUsed) MB GART")
+        }
+        let disp = shortParts.isEmpty ? nil : "GPU: " + shortParts.joined(separator: " · ")
+        let tip = fullParts.isEmpty ? nil : fullParts.joined(separator: " · ")
+        return VmTelemetrySnapshot(
+            displayText: disp,
+            detailTooltip: tip,
+            psoActive: psoActive,
+            psoQueued: psoQueued,
+            psoCompiledTotal: psoCompiledTotal,
+            psoLastMs: psoLastMs,
+            guestMonoMs: guestMonoMs
+        )
     }
 
     private func readBrokerTelemetryString() -> String? {
@@ -1833,7 +2008,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
-        return "Telemetry: \(vramUsedMB) MB VRAM used · \(gartUsedMB) MB GART"
+        return "GPU: \(vramUsedMB) MB VRAM · \(gartUsedMB) MB GART"
     }
 
     private func sampleOpenMenuTelemetry() {
@@ -1841,18 +2016,69 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let setupProg = self.isInstallingRuntime ? self.latestSetupProgress() : nil
-            let text = self.readVmTelemetryString() ?? self.readBrokerTelemetryString()
+            let vmSnap = self.readVmTelemetrySnapshot()
+            let brokerText = (vmSnap == nil) ? self.readBrokerTelemetryString() : nil
             DispatchQueue.main.async {
                 guard self.isMenuCurrentlyOpen else { return }
                 if self.isInstallingRuntime, let prog = setupProg {
-                    self.statusHeaderItem.title = prog.header
-                    self.fwDetailItem.title = prog.detail
+                    self.setMenuTitle(self.statusHeaderItem, prog.header)
+                    self.setMenuTitle(self.fwDetailItem, prog.detail)
                     self.statusItem.button?.toolTip = prog.header
                 }
-                if let t = text {
-                    self.telemetryDetailItem.title = t
+                if let snap = vmSnap {
+                    if let disp = snap.displayText {
+                        self.setMenuTitle(self.telemetryDetailItem, disp, tooltip: snap.detailTooltip)
+                        self.telemetryDetailItem.isHidden = false
+                    } else {
+                        self.telemetryDetailItem.isHidden = true
+                    }
+
+                    let deltaCompiled = (self.prevPsoCompiledTotal != nil && snap.psoCompiledTotal != self.prevPsoCompiledTotal!)
+                    self.prevPsoCompiledTotal = snap.psoCompiledTotal
+                    var recentByGuestClock = false
+                    if snap.psoCompiledTotal > 0 && snap.psoLastMs != 0 && snap.guestMonoMs != 0 {
+                        let ageMs = Int32(bitPattern: snap.guestMonoMs &- snap.psoLastMs)
+                        if ageMs <= 2200 {
+                            recentByGuestClock = true
+                        }
+                    }
+                    let activeNow = (snap.psoActive > 0 || snap.psoQueued > 0 || deltaCompiled || recentByGuestClock)
+                    if activeNow {
+                        self.psoCompilingHoldUntil = Date().addingTimeInterval(2.2)
+                    }
+                    let showCompiling = activeNow || (self.psoCompilingHoldUntil.map { Date() < $0 } ?? false)
+                    self.isPsoCurrentlyCompiling = showCompiling
+
+                    if showCompiling {
+                        let shaderLine: String
+                        if snap.psoQueued > 0 {
+                            shaderLine = "Shaders: \(snap.psoActive) active · \(snap.psoQueued) queued"
+                        } else if snap.psoActive > 0 {
+                            shaderLine = "Shaders: Compiling (\(snap.psoCompiledTotal) done)"
+                        } else {
+                            shaderLine = "Shaders: Compiling (\(snap.psoCompiledTotal) · busy)"
+                        }
+                        let shaderTip = "Game is compiling DX12/Vulkan PSOs on nv-vm (\(snap.psoActive) active workers, \(snap.psoQueued) queued, \(snap.psoCompiledTotal) compiled total) — app is working normally, not frozen."
+                        self.setMenuTitle(self.shaderDetailItem, shaderLine, tooltip: shaderTip)
+                        self.shaderDetailItem.isHidden = false
+                        if !self.isInstallingRuntime && !self.isCheckingOrInstallingUpdate && self.baseActiveStatusHeader != nil {
+                            self.setMenuTitle(self.statusHeaderItem, "eGPU Active · Compiling Shaders…", tooltip: shaderTip)
+                        }
+                    } else {
+                        self.shaderDetailItem.isHidden = true
+                        if !self.isInstallingRuntime && !self.isCheckingOrInstallingUpdate,
+                           let baseHdr = self.baseActiveStatusHeader {
+                            self.setMenuTitle(self.statusHeaderItem, baseHdr)
+                        }
+                    }
+                } else if let bText = brokerText {
+                    self.isPsoCurrentlyCompiling = false
+                    self.shaderDetailItem.isHidden = true
+                    self.setMenuTitle(self.telemetryDetailItem, bText)
                     self.telemetryDetailItem.isHidden = false
                 } else {
+                    self.isPsoCurrentlyCompiling = false
+                    self.shaderDetailItem.isHidden = true
                     self.detachVmHudShm()
                     self.telemetryDetailItem.isHidden = true
                 }
@@ -2112,7 +2338,8 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.syncProblemMenuState()
 
                 if !clientApps.isEmpty {
-                    self.inUseDetailItem.title = "In use by " + clientApps.joined(separator: ", ")
+                    let fullUsed = "In use by " + clientApps.joined(separator: ", ")
+                    self.setMenuTitle(self.inUseDetailItem, fullUsed, tooltip: fullUsed)
                     self.inUseDetailItem.isHidden = false
                 } else {
                     self.inUseDetailItem.isHidden = true
@@ -2120,20 +2347,24 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
                 let ver = self.currentAppVersion
                 if let prog = setupProg {
-                    self.fwDetailItem.title = prog.detail
+                    self.setMenuTitle(self.fwDetailItem, prog.detail)
                 } else if fwOk && vmOk {
-                    self.fwDetailItem.title = "Runtime: Ready (v\(ver) · NVIDIA 620.85.02)"
+                    self.setMenuTitle(self.fwDetailItem, "Runtime: Ready (v\(ver) · 620.85.02)", tooltip: "Runtime: Ready (v\(ver) · NVIDIA 620.85.02)")
                 } else if fwOk && !vmOk {
-                    self.fwDetailItem.title = "Runtime: v\(ver) · GSP OK · Linux VM Setup Needed"
+                    self.setMenuTitle(self.fwDetailItem, "Runtime: v\(ver) · Linux VM Setup Needed")
                 } else if !fwOk && vmOk {
-                    self.fwDetailItem.title = "Runtime: v\(ver) · Linux VM OK · GSP Missing"
+                    self.setMenuTitle(self.fwDetailItem, "Runtime: v\(ver) · GSP Firmware Missing")
                 } else {
-                    self.fwDetailItem.title = "Runtime: v\(ver) · Missing (click Install / Update Runtime)"
+                    self.setMenuTitle(self.fwDetailItem, "Runtime: v\(ver) · Setup Needed")
                 }
 
                 self.syncUpdateMenuItemTitle()
                 let busyMaint = self.isInstallingRuntime || self.isCheckingOrInstallingUpdate
-                self.computeStartStopItem.title = isComputeMode ? "Stop Compute VM (SIGTERM)" : "Start Compute VM"
+                self.setMenuTitle(
+                    self.computeStartStopItem,
+                    isComputeMode ? "Stop Compute VM (SIGTERM)" : "Start Compute VM",
+                    menuWidth: self.subMenuFixedWidth
+                )
                 self.computeStartStopItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
                 self.computeInitItem.isEnabled = !busyMaint && vPids.isEmpty && bPids.isEmpty
                 self.computeProfileMenuItem.isEnabled = !busyMaint && vPids.isEmpty && bPids.isEmpty
@@ -2141,69 +2372,107 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.computeShellItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
                 self.computeJupyterItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
                 self.computeComfyItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
-                self.extendDesktopItem.title = dPids.isEmpty ? "Extend Desktop to eGPU Monitor" : "Stop External Monitor Desktop (SIGTERM)"
+                self.setMenuTitle(
+                    self.extendDesktopItem,
+                    dPids.isEmpty ? "Extend Desktop to eGPU Monitor" : "Stop External Monitor Desktop (SIGTERM)",
+                    menuWidth: self.subMenuFixedWidth
+                )
                 self.extendDesktopItem.state = dPids.isEmpty ? .off : .on
                 self.extendDesktopItem.isEnabled = !busyMaint && (!dPids.isEmpty || vPids.isEmpty)
                 self.probeMonitorsItem.isEnabled = !busyMaint && vPids.isEmpty
                 self.toggleSoundItem.state = aPids.isEmpty ? .off : .on
-                self.toggleSoundItem.title = aPids.isEmpty ? "Enable HDMI / DisplayPort Audio" : "HDMI / DisplayPort Audio Active"
+                self.setMenuTitle(
+                    self.toggleSoundItem,
+                    aPids.isEmpty ? "Enable HDMI / DisplayPort Audio" : "HDMI / DisplayPort Audio Active",
+                    menuWidth: self.subMenuFixedWidth
+                )
                 self.toggleSoundItem.isEnabled = !busyMaint
 
+                let shortGpuModel = kextState.gpuModelName.replacingOccurrences(of: "NVIDIA GeForce ", with: "NVIDIA ")
+
                 if self.isCheckingOrInstallingUpdate {
+                    self.baseActiveStatusHeader = nil
                     self.setStatusIcon(
                         state: .installing,
                         tooltip: "Downloading or installing NVGPU update"
                     )
-                    self.statusHeaderItem.title = "Updating NVGPU for macOS…"
+                    self.setMenuTitle(self.statusHeaderItem, "Updating NVGPU for macOS…")
                     self.stopEgpuItem.isEnabled = false
                     self.setupFwItem.isEnabled = false
                     return
                 }
 
                 if self.isInstallingRuntime {
+                    self.baseActiveStatusHeader = nil
                     let prog = setupProg ?? self.latestSetupProgress()
                     self.setStatusIcon(
                         state: .installing,
                         tooltip: prog.header
                     )
-                    self.statusHeaderItem.title = prog.header
-                    self.fwDetailItem.title = prog.detail
+                    self.setMenuTitle(self.statusHeaderItem, prog.header)
+                    self.setMenuTitle(self.fwDetailItem, prog.detail)
                     self.stopEgpuItem.isEnabled = false
-                    self.setupFwItem.title = "Installing NVIDIA Runtime…"
+                    self.setMenuTitle(self.setupFwItem, "Installing NVIDIA Runtime…")
                     self.setupFwItem.isEnabled = false
                     return
                 }
-                self.setupFwItem.title = "Install / Update NVIDIA Runtime & Firmware…"
+                self.setMenuTitle(self.setupFwItem, "Install / Update NVIDIA Runtime…", tooltip: "Install / Update NVIDIA Runtime & Firmware…")
                 self.setupFwItem.isEnabled = true
 
                 if !vPids.isEmpty || !bPids.isEmpty {
                     self.isStartingSession = false
                     var parts: [String] = []
+                    var shortParts: [String] = []
                     if !vPids.isEmpty {
                         let modeTag = isComputeMode ? "Compute (nv-vm)" : "Gaming (nv-vm)"
-                        parts.append("\(modeTag) · PID \(vPids.map(String.init).joined(separator: ", "))")
+                        let shortTag = isComputeMode ? "Compute" : "Gaming"
+                        let pidStr = vPids.map(String.init).joined(separator: ", ")
+                        parts.append("\(modeTag) · PID \(pidStr)")
+                        shortParts.append("\(shortTag) · PID \(pidStr)")
                     }
                     if !bPids.isEmpty {
-                        parts.append("Bare-Metal CUDA (nvgpu-brokerd) · PID \(bPids.map(String.init).joined(separator: ", "))")
+                        let pidStr = bPids.map(String.init).joined(separator: ", ")
+                        parts.append("Bare-Metal CUDA (nvgpu-brokerd) · PID \(pidStr)")
+                        shortParts.append("CUDA · PID \(pidStr)")
                     }
                     let summary = parts.joined(separator: " + ")
+                    let shortHeader = "eGPU Active · " + shortParts.joined(separator: " + ")
+                    self.baseActiveStatusHeader = shortHeader
                     self.setStatusIcon(
                         state: .active,
                         tooltip: "\(summary) — do NOT hot-unplug USB4 cable"
                     )
-                    self.statusHeaderItem.title = "eGPU ACTIVE: \(summary)"
-                    self.hwDetailItem.title = attached ? "Hardware: \(kextState.gpuModelName) Attached" : "Hardware: Active Session"
+                    if self.isPsoCurrentlyCompiling {
+                        self.setMenuTitle(self.statusHeaderItem, "eGPU Active · Compiling Shaders…", tooltip: "eGPU ACTIVE: \(summary)")
+                    } else {
+                        self.setMenuTitle(self.statusHeaderItem, shortHeader, tooltip: "eGPU ACTIVE: \(summary)")
+                    }
+                    self.setMenuTitle(
+                        self.hwDetailItem,
+                        attached ? "Hardware: \(shortGpuModel) Attached" : "Hardware: Active Session",
+                        tooltip: attached ? "Hardware: \(kextState.gpuModelName) Attached" : nil
+                    )
                     self.stopEgpuItem.isEnabled = true
                 } else if self.isStartingSession {
+                    self.baseActiveStatusHeader = nil
+                    self.isPsoCurrentlyCompiling = false
+                    self.shaderDetailItem.isHidden = true
                     self.setStatusIcon(
                         state: .active,
                         tooltip: "Booting ARM64 Linux VM and initializing RTX 50-series GPU"
                     )
-                    self.statusHeaderItem.title = "Starting eGPU Session…"
-                    self.hwDetailItem.title = attached ? "Hardware: \(kextState.gpuModelName) Attached" : "Hardware: Starting"
+                    self.setMenuTitle(self.statusHeaderItem, "Starting eGPU Session…")
+                    self.setMenuTitle(
+                        self.hwDetailItem,
+                        attached ? "Hardware: \(shortGpuModel) Attached" : "Hardware: Starting",
+                        tooltip: attached ? "Hardware: \(kextState.gpuModelName) Attached" : nil
+                    )
                     self.stopEgpuItem.isEnabled = true
                 } else {
+                    self.baseActiveStatusHeader = nil
+                    self.isPsoCurrentlyCompiling = false
                     self.telemetryDetailItem.isHidden = true
+                    self.shaderDetailItem.isHidden = true
                     let currentProb = self.activeProblem()
                     if attached {
                         let ready = fwOk && vmOk
@@ -2211,24 +2480,32 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         let tip = currentProb?.summary
                             ?? (ready ? "\(kextState.gpuModelName) idle — safe to sleep or unplug" : "eGPU attached — click Install / Update NVIDIA Runtime")
                         self.setStatusIcon(state: targetState, tooltip: tip)
-                        self.statusHeaderItem.title = ready ? "eGPU Idle — Safe to Unplug" : "eGPU Attached — Runtime Setup Needed"
-                        self.hwDetailItem.title = "Hardware: \(kextState.gpuModelName) Attached"
+                        self.setMenuTitle(self.statusHeaderItem, ready ? "eGPU Idle — Safe to Unplug" : "eGPU Attached — Runtime Setup Needed")
+                        self.setMenuTitle(
+                            self.hwDetailItem,
+                            "Hardware: \(shortGpuModel) Attached",
+                            tooltip: "Hardware: \(kextState.gpuModelName) Attached"
+                        )
                         self.stopEgpuItem.isEnabled = false
                     } else if kextState.pciPresent {
                         self.setStatusIcon(
                             state: .warning,
                             tooltip: currentProb?.summary ?? "\(kextState.gpuModelName) on PCIe — restart Mac to load NVGPUDirect.kext"
                         )
-                        self.statusHeaderItem.title = "eGPU Detected on USB4 — Driver Not Active"
-                        self.hwDetailItem.title = "Hardware: \(kextState.gpuModelName) (Unclaimed)"
+                        self.setMenuTitle(self.statusHeaderItem, "eGPU Detected — Driver Not Active")
+                        self.setMenuTitle(
+                            self.hwDetailItem,
+                            "Hardware: \(shortGpuModel) (Unclaimed)",
+                            tooltip: "Hardware: \(kextState.gpuModelName) (Unclaimed)"
+                        )
                         self.stopEgpuItem.isEnabled = false
                     } else {
                         self.setStatusIcon(
                             state: (currentProb != nil) ? .warning : .disconnected,
                             tooltip: currentProb?.summary ?? "No NVGPUDriver device attached (plug in eGPU or reboot after kext install)"
                         )
-                        self.statusHeaderItem.title = "No eGPU Detected — Safe"
-                        self.hwDetailItem.title = "Hardware: Not Attached"
+                        self.setMenuTitle(self.statusHeaderItem, "No eGPU Detected — Safe")
+                        self.setMenuTitle(self.hwDetailItem, "Hardware: Not Attached")
                         self.stopEgpuItem.isEnabled = false
                     }
 
@@ -2810,6 +3087,10 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func launchSteamGame(_ sender: NSMenuItem) {
+        if let pair = sender.representedObject as? [String], pair.count == 2, !pair[0].isEmpty {
+            launchNvgpuRun(args: ["--steam-app", pair[0]], label: pair[1])
+            return
+        }
         guard let appid = sender.representedObject as? String, !appid.isEmpty else { return }
         launchNvgpuRun(args: ["--steam-app", appid], label: sender.title)
     }
@@ -3563,13 +3844,17 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let status = SMAppService.mainApp.status
         switch status {
         case .enabled:
-            loginItem.title = "Launch at Login"
+            setMenuTitle(loginItem, "Launch at Login")
             loginItem.state = .on
         case .requiresApproval:
-            loginItem.title = "Launch at Login (Approve in System Settings…)"
+            setMenuTitle(
+                loginItem,
+                "Launch at Login (Needs Approval…)",
+                tooltip: "Approve NVGPU Monitor under System Settings → General → Login Items"
+            )
             loginItem.state = .mixed
         default:
-            loginItem.title = "Launch at Login"
+            setMenuTitle(loginItem, "Launch at Login")
             loginItem.state = .off
         }
     }
