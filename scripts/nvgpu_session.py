@@ -41,7 +41,8 @@ HELPER_EXES = {
     "winedevice.exe", "conhost.exe", "rundll32.exe", "reg.exe", "cmd.exe",
     "crashreporter.exe", "redengineerrorreporter.exe", "crs-handler.exe",
     "redprelauncher.exe", "rockstarsteamhelper.exe", "rockstarservice.exe",
-    "rockstarerrorhandler.exe", "socialclubhelper.exe", "launcherpatcher.exe",
+    "rockstarerrorhandler.exe", "socialclubhelper.exe", "launcher.exe", "launcherpatcher.exe",
+    "playrdr2.exe", "playgtav.exe", "gtavlauncher.exe",
     "ueprereqsetup_x64.exe", "vc_redist.x64.exe",
     "wineboot.exe", "winemenubuilder.exe", "start.exe",
 }
