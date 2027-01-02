@@ -131,7 +131,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "1.2.6"
+        return "1.2.7"
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

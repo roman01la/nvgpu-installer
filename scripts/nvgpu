@@ -459,17 +459,113 @@ cmd_run() {
         exit 1
     fi
 
+    local cache_base="${XDG_CACHE_HOME:-$HOME/.cache}/nvgpu"
+    local cx26_pkg="$NVGPU_HOME/wine-cx26-opt"
+    local cx26_mode="${NVGPU_CX26_OPT:-${RTX5070_CX26_OPT:-auto}}"
+    if [[ "$cx26_mode" != "0" && -z "${NVGPU_WINE_BIN:-}" && -x "$cx26_pkg/bin/wineserver" && -x "$cx26_pkg/lib/wine/x86_64-unix/wine" && -d "$wine_dir/lib/wine/x86_64-unix" ]]; then
+        local ws_ver=""
+        ws_ver="$(DYLD_FALLBACK_LIBRARY_PATH="${fw:+$fw:}$wine_dir/lib:/usr/lib" "$wineserver_bin" --version 2>/dev/null || true)"
+        if [[ "$cx26_mode" == "1" || "$ws_ver" == "Wine 11.0"* ]]; then
+            local cx26_rt="$cache_base/wine-cx26-opt"
+            if python3 - "$cx26_pkg" "$wine_dir" "$cx26_rt" <<'PY'
+import os, shutil, sys
+from pathlib import Path
+
+pkg = Path(sys.argv[1])
+wdir = Path(sys.argv[2])
+dst = Path(sys.argv[3])
+src_nt = wdir / "lib/wine/x86_64-unix/ntdll.so"
+pkg_nt = pkg / "lib/wine/x86_64-unix/ntdll.so"
+pkg_ws = pkg / "bin/wineserver"
+if not (src_nt.is_file() and pkg_nt.is_file() and pkg_ws.is_file()):
+    raise SystemExit(1)
+
+st_src = src_nt.stat()
+st_pkg = pkg_nt.stat()
+st_ws = pkg_ws.stat()
+pkg_w32u = pkg / "lib/wine/x86_64-unix/win32u.so"
+w32u_tag = f"{pkg_w32u.stat().st_mtime_ns}:{pkg_w32u.stat().st_size}" if pkg_w32u.is_file() else "none"
+stamp = f"{wdir}|{st_src.st_mtime_ns}:{st_src.st_size}|{st_pkg.st_mtime_ns}:{st_pkg.st_size}|{st_ws.st_mtime_ns}:{st_ws.st_size}|{w32u_tag}\n"
+stamp_file = dst / ".cx26_stamp"
+if stamp_file.is_file() and (dst / "bin/wineserver").is_file() and (dst / "bin/wine").exists():
+    try:
+        if stamp_file.read_text(encoding="utf-8") == stamp:
+            raise SystemExit(0)
+    except OSError:
+        pass
+
+for sub in ("bin", "lib/wine/x86_64-unix", "lib/wine/x86_64-windows", "lib/wine/i386-windows", "share"):
+    (dst / sub).mkdir(parents=True, exist_ok=True)
+
+shutil.copy2(pkg_ws, dst / "bin/wineserver")
+shutil.copy2(pkg / "lib/wine/x86_64-unix/wine", dst / "lib/wine/x86_64-unix/wine")
+wine_link = dst / "bin/wine"
+if wine_link.is_symlink() or wine_link.exists():
+    wine_link.unlink()
+os.symlink("../lib/wine/x86_64-unix/wine", wine_link)
+
+pkg_unix_overrides = {p.name: p for p in (pkg / "lib/wine/x86_64-unix").glob("*.so") if p.is_file()}
+for so in (wdir / "lib/wine/x86_64-unix").glob("*.so"):
+    if so.name in pkg_unix_overrides:
+        continue
+    shutil.copy2(so, dst / "lib/wine/x86_64-unix" / so.name)
+for name, p in pkg_unix_overrides.items():
+    shutil.copy2(p, dst / "lib/wine/x86_64-unix" / name)
+
+share_link = dst / "share/wine"
+if (wdir / "share/wine").is_dir():
+    if share_link.is_symlink() or share_link.exists():
+        if share_link.is_dir() and not share_link.is_symlink():
+            shutil.rmtree(share_link)
+        else:
+            share_link.unlink()
+    os.symlink(wdir / "share/wine", share_link)
+
+for arch_dir in ("x86_64-windows", "i386-windows"):
+    sdir = wdir / "lib/wine" / arch_dir
+    ddir = dst / "lib/wine" / arch_dir
+    pdir = pkg / "lib/wine" / arch_dir
+    if not sdir.is_dir():
+        continue
+    pkg_dlls = {p.name.lower(): p for p in pdir.glob("*.dll") if p.is_file() and not p.is_symlink()} if pdir.is_dir() else {}
+    want = {e.name for e in sdir.iterdir() if e.name.lower() not in pkg_dlls}
+    for existing in list(ddir.iterdir()):
+        if existing.name.lower() not in pkg_dlls and existing.name not in want:
+            existing.unlink(missing_ok=True)
+    for _, p in pkg_dlls.items():
+        target = ddir / p.name
+        if target.is_symlink() or target.exists():
+            target.unlink()
+        shutil.copy2(p, target)
+    for entry in sdir.iterdir():
+        if entry.name.lower() in pkg_dlls:
+            continue
+        target = ddir / entry.name
+        if target.is_symlink() or target.exists():
+            target.unlink()
+        os.symlink(entry, target)
+
+stamp_file.write_text(stamp, encoding="utf-8")
+PY
+            then
+                wine_bin="$cx26_rt/bin/wine"
+                wineserver_bin="$cx26_rt/bin/wineserver"
+            fi
+        fi
+    fi
+
     local dll_root="$NVGPU_HOME/wine-dlls"
     export NVGPU_SESSION_MODE="wine"
     export NVK_BACKEND="nvidia-linux-d3d12"
     export NVGPU_DLL_ROOT="$dll_root"
     export NVGPU_HAGS_LIB="$NVGPU_LIB/libwine_hags_shim.dylib"
     export WINESERVER_BIN="$wineserver_bin"
+    export WINESERVER="${WINESERVER:-$wineserver_bin}"
     export SikarugirAppWine11=1
     export WINEPREFIX="$prefix"
     export WINEARCH=win64
-    export WINEESYNC=1
     export WINEMSYNC="${WINEMSYNC:-1}"
+    export WINEMSYNC_QLIMIT="${WINEMSYNC_QLIMIT:-1024}"
     export WINEDEBUG="${WINEDEBUG:--all}"
     export VKD3D_DEBUG="${VKD3D_DEBUG:-none}"
     export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-none}"
@@ -487,7 +583,6 @@ cmd_run() {
     export WINEPATH="${WINEPATH:+${WINEPATH};}${win_dll_x64}"
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}nvcuda=b"
 
-    local cache_base="${XDG_CACHE_HOME:-$HOME/.cache}/nvgpu"
     export DXVK_STATE_CACHE_PATH="${DXVK_STATE_CACHE_PATH:-$cache_base/dxvk-cache}"
     mkdir -p "$DXVK_STATE_CACHE_PATH"
 
@@ -501,6 +596,15 @@ cmd_run() {
     fi
     if [[ ",${VKD3D_CONFIG:-}," != *",no_staggered_submit,"* && ",${VKD3D_CONFIG:-}," != *",staggered_submit,"* ]]; then
         export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}no_staggered_submit"
+    fi
+    if [[ ",${VKD3D_CONFIG:-}," != *",extra_rtas_sync,"* && ",${VKD3D_CONFIG:-}," != *",no_extra_rtas_sync,"* ]]; then
+        export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}extra_rtas_sync"
+    fi
+    if [[ ",${VKD3D_CONFIG:-}," != *",defer_resource_destruction,"* && ",${VKD3D_CONFIG:-}," != *",no_defer_resource_destruction,"* ]]; then
+        export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}defer_resource_destruction"
+    fi
+    if [[ ",${VKD3D_CONFIG:-}," != *",rtas_allow_blas_rebuild_sizes,"* && ",${VKD3D_CONFIG:-}," != *",no_rtas_allow_blas_rebuild_sizes,"* ]]; then
+        export VKD3D_CONFIG="${VKD3D_CONFIG:+${VKD3D_CONFIG},}rtas_allow_blas_rebuild_sizes"
     fi
     export DYLD_FALLBACK_LIBRARY_PATH="${fw:+$fw:}$wine_dir/lib:$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
 

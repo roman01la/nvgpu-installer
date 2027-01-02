@@ -11,7 +11,7 @@ NVLINUX_REPO="${NVLINUX_REPO:-$SCRATCH_DIR/nvidia-linux-icd}"
 MESA_REPO="${MESA_REPO:-$SCRATCH_DIR/mesa-nvk-macos}"
 WINSTACK_REPO="${WINSTACK_REPO:-$SCRATCH_DIR/win-stack}"
 
-VERSION="${NVGPU_PKG_VERSION:-1.2.6}"
+VERSION="${NVGPU_PKG_VERSION:-1.2.7}"
 OUT_DIR="$ROOT/dist"
 
 INCLUDE_PROPRIETARY=0
@@ -54,6 +54,7 @@ NV_VM_MODULES="$NVLINUX_REPO/linux-guest/modules"
 DLL_SRC="$WINSTACK_REPO/d3d12-vm-dlls"
 THUNK_DYLIB="$WINSTACK_REPO/vk-arm64-thunk/build/libvulkan_nouveau_thunk.dylib"
 HAGS_DYLIB="$WINSTACK_REPO/hags-shim/build/libwine_hags_shim.dylib"
+CX26_SRC="$WINSTACK_REPO/wine-cx26-opt"
 
 ZSTD_ARM64="${ZSTD_ARM64:-/opt/homebrew/opt/zstd/lib/libzstd.1.dylib}"
 ZSTD_X64="${ZSTD_X64:-/usr/local/opt/zstd/lib/libzstd.1.dylib}"
@@ -64,6 +65,11 @@ for req in \
     "$LIBVULKAN_NVK" "$SHADERD" \
     "$NV_VM_BIN" "$NVIDIA_VKD_BIN" "$NV_VM_DTB" "$NV_VM_KERNEL" \
     "$THUNK_DYLIB" "$HAGS_DYLIB" \
+    "$CX26_SRC/bin/wineserver" \
+    "$CX26_SRC/lib/wine/x86_64-unix/wine" \
+    "$CX26_SRC/lib/wine/x86_64-unix/ntdll.so" \
+    "$CX26_SRC/lib/wine/x86_64-windows/ntdll.dll" \
+    "$CX26_SRC/lib/wine/i386-windows/ntdll.dll" \
     "$ZSTD_ARM64" "$ZSTD_X64" "$SPIRV_ARM64"; do
     if [[ ! -f "$req" ]]; then
         echo "ERROR: Missing required build artifact: $req" >&2
@@ -96,6 +102,10 @@ mkdir -p "$OUT_DIR" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/x86_64-windows" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/i386-windows" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/x86_64-unix" \
+    "$STAGE/wine_root/Library/Application Support/NVGPU/wine-cx26-opt/bin" \
+    "$STAGE/wine_root/Library/Application Support/NVGPU/wine-cx26-opt/lib/wine/x86_64-unix" \
+    "$STAGE/wine_root/Library/Application Support/NVGPU/wine-cx26-opt/lib/wine/x86_64-windows" \
+    "$STAGE/wine_root/Library/Application Support/NVGPU/wine-cx26-opt/lib/wine/i386-windows" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/lib" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/share" \
     "$STAGE/components" \
@@ -378,6 +388,31 @@ if [[ -f "$WINE_HOME/wine-dlls/x86_64-unix/d3d12core.so" ]]; then
     codesign -f -s - "$WINE_HOME/wine-dlls/x86_64-unix/d3d12core.so"
 fi
 
+# CrossOver 26 Wine 11.0 performance overlay (native arm64 wineserver + MSync/futex/Proton ntdll/win32u/kernelbase)
+cp "$CX26_SRC/bin/wineserver" "$WINE_HOME/wine-cx26-opt/bin/wineserver"
+cp "$CX26_SRC/lib/wine/x86_64-unix/wine" "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/wine"
+ln -sfn "../lib/wine/x86_64-unix/wine" "$WINE_HOME/wine-cx26-opt/bin/wine"
+cp "$CX26_SRC/lib/wine/x86_64-unix/ntdll.so" "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/ntdll.so"
+if [[ -f "$CX26_SRC/lib/wine/x86_64-unix/win32u.so" ]]; then
+    cp "$CX26_SRC/lib/wine/x86_64-unix/win32u.so" "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/win32u.so"
+    chmod 755 "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/win32u.so"
+    codesign -f -s - "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/win32u.so"
+fi
+for mod in ntdll.dll win32u.dll kernelbase.dll; do
+    if [[ -f "$CX26_SRC/lib/wine/x86_64-windows/$mod" && ! -L "$CX26_SRC/lib/wine/x86_64-windows/$mod" ]]; then
+        cp "$CX26_SRC/lib/wine/x86_64-windows/$mod" "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-windows/$mod"
+    fi
+    if [[ -f "$CX26_SRC/lib/wine/i386-windows/$mod" && ! -L "$CX26_SRC/lib/wine/i386-windows/$mod" ]]; then
+        cp "$CX26_SRC/lib/wine/i386-windows/$mod" "$WINE_HOME/wine-cx26-opt/lib/wine/i386-windows/$mod"
+    fi
+done
+chmod 755 "$WINE_HOME/wine-cx26-opt/bin/wineserver" \
+          "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/wine" \
+          "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/ntdll.so"
+codesign -f -s - "$WINE_HOME/wine-cx26-opt/bin/wineserver"
+codesign -f -s - "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/wine"
+codesign -f -s - "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/ntdll.so"
+
 # Host Vulkan thunk ICD + HAGS shim
 cp "$THUNK_DYLIB" "$WINE_HOME/lib/libvulkan_nouveau_thunk.dylib"
 cp "$HAGS_DYLIB" "$WINE_HOME/lib/libwine_hags_shim.dylib"
@@ -405,6 +440,9 @@ BAD_LINKS="$(otool -L \
     "$RT_HOME/bin/"* \
     "$APP_BUNDLE/Contents/MacOS/NVGPU Monitor" \
     "$WINE_HOME/wine-dlls/x86_64-unix/"*.so \
+    "$WINE_HOME/wine-cx26-opt/bin/wineserver" \
+    "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/wine" \
+    "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/"*.so \
     "$WINE_HOME/lib/"*.dylib 2>/dev/null | grep -E '/opt/homebrew|/usr/local/opt|/Users/' || true)"
 if [[ -n "$BAD_LINKS" ]]; then
     echo "ERROR: Found non-portable dynamic library references:" >&2

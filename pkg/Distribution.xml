@@ -63,8 +63,8 @@
         <pkg-ref id="com.local.nvgpu.wine"/>
     </choice>
 
-    <pkg-ref id="com.local.nvgpu.kext" version="1.2.6">nvgpu-kext.pkg</pkg-ref>
-    <pkg-ref id="com.local.nvgpu.runtime" version="1.2.6">nvgpu-runtime.pkg</pkg-ref>
-    <pkg-ref id="com.local.nvgpu.menubar" version="1.2.6">nvgpu-menubar.pkg</pkg-ref>
-    <pkg-ref id="com.local.nvgpu.wine" version="1.2.6">nvgpu-wine.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.kext" version="1.2.7">nvgpu-kext.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.runtime" version="1.2.7">nvgpu-runtime.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.menubar" version="1.2.7">nvgpu-menubar.pkg</pkg-ref>
+    <pkg-ref id="com.local.nvgpu.wine" version="1.2.7">nvgpu-wine.pkg</pkg-ref>
 </installer-gui-script>
