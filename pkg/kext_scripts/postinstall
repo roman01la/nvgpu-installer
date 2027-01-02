@@ -16,7 +16,7 @@ codesign -f -s - "$DST" 2>/dev/null || true
 
 kmutil print-diagnostics -p "$DST" -a arm64e || true
 
-# Trigger Auxiliary Kernel Collection rebuild; reboot is requested by Distribution.xml
-kmutil load -z -p "$DST" || true
+# Request user authorization & Auxiliary Kernel Collection rebuild in Privacy & Security
+kmutil load -p "$DST" || true
 
 exit 0

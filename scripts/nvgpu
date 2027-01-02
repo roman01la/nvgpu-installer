@@ -320,10 +320,22 @@ cmd_doctor() {
         ok=0
     fi
 
-    if kmutil showloaded --list-only 2>/dev/null | grep -q "com.local.driver.NVGPUDirect"; then
-        echo "Kext loaded:  OK (com.local.driver.NVGPUDirect)"
+    local disk_kext_ver="" loaded_kext_line="" loaded_kext_ver=""
+    if [[ -f "$NVGPU_KEXT/Contents/Info.plist" ]]; then
+        disk_kext_ver="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$NVGPU_KEXT/Contents/Info.plist" 2>/dev/null || true)"
+    fi
+    loaded_kext_line="$(kmutil showloaded --list-only 2>/dev/null | grep "com.local.driver.NVGPUDirect" || true)"
+    if [[ -n "$loaded_kext_line" ]]; then
+        loaded_kext_ver="$(printf '%s\n' "$loaded_kext_line" | sed -n 's/.*com\.local\.driver\.NVGPUDirect (\([^)]*\)).*/\1/p' | head -n 1)"
+        if [[ -n "$disk_kext_ver" && -n "$loaded_kext_ver" && "$disk_kext_ver" != "$loaded_kext_ver" ]]; then
+            echo "Kext loaded:  UPDATE PENDING (running v$loaded_kext_ver, disk v$disk_kext_ver)"
+            echo "  [ACTION] Run 'sudo kmutil load -p $NVGPU_KEXT', click Allow in System Settings -> Privacy & Security, then reboot"
+            ok=0
+        else
+            echo "Kext loaded:  OK (com.local.driver.NVGPUDirect${loaded_kext_ver:+ v$loaded_kext_ver})"
+        fi
     else
-        echo "Kext loaded:  NOT LOADED (reboot after install or plug in eGPU)"
+        echo "Kext loaded:  NOT LOADED -> run 'sudo kmutil load -p $NVGPU_KEXT', click Allow in System Settings -> Privacy & Security, then reboot"
         ok=0
     fi
 

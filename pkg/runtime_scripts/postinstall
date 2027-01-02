@@ -4,8 +4,9 @@ set -eu
 NVGPU_HOME="/Library/Application Support/NVGPU"
 mkdir -p "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm" /usr/local/bin
 chmod 755 "$NVGPU_HOME" "$NVGPU_HOME/bin" "$NVGPU_HOME/lib" "$NVGPU_HOME/share"
-chown root:admin "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm" 2>/dev/null || true
+chown -R root:admin "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm" 2>/dev/null || true
 chmod 775 "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm"
+chmod -R ug+rwX,o+rX "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm" 2>/dev/null || true
 chmod 755 /usr/local/bin/nvgpu "$NVGPU_HOME/Uninstall NVGPU.command"
 
 # Clean up retired Mesa NVK files from pre-1.3.0 installations so no broken ICD JSON remains

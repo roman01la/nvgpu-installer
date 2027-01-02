@@ -199,24 +199,165 @@ def find_zstd_lib() -> Path | None:
     return None
 
 
+def _atomic_write_bytes(dst: Path, data: bytes, mode: int = 0o664) -> None:
+    tmp_path = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+    try:
+        tmp_path.write_bytes(data)
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, dst)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_stream(dst: Path, src_stream, mode: int = 0o664) -> int:
+    tmp_path = dst.parent / f".{dst.name}.tmp.{os.getpid()}"
+    try:
+        with tmp_path.open("wb") as out_f:
+            shutil.copyfileobj(src_stream, out_f, length=512 * 1024)
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, dst)
+        return dst.stat().st_size
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _parse_final_content_length(hdr_path: Path) -> int:
+    try:
+        raw = hdr_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return 0
+    blocks = [b for b in re.split(r"\r?\n\r?\n", raw) if b.strip()]
+    http_blocks = [b for b in blocks if b.lstrip().startswith("HTTP/")]
+    if not http_blocks:
+        return 0
+    matches = re.findall(r"(?im)^content-length:\s*(\d+)\s*$", http_blocks[-1])
+    if not matches:
+        return 0
+    try:
+        return int(matches[-1])
+    except ValueError:
+        return 0
+
+
 def download_file(url: str, dst: Path, label: str) -> None:
     print(f"[nvgpu-fw] Downloading {label}\n           {url}", flush=True)
-    # Prefer macOS built-in curl for reliable TLS, redirects, and progress bar
-    if shutil.which("curl"):
-        rc = subprocess.run(
-            ["curl", "-fL", "--retry", "3", "--progress-bar", "-o", str(dst), url],
-            check=False,
-        ).returncode
-        if rc == 0 and dst.is_file() and dst.stat().st_size > 0:
-            return
-        raise RuntimeError(f"curl failed (exit {rc}) downloading {url}")
-
-    req = urllib.request.Request(url, headers={"User-Agent": "nvgpu-macos-setup/1.0"})
+    tmp_dst = dst.parent / f".{dst.name}.part.{os.getpid()}"
+    hdr_path = dst.parent / f".{dst.name}.hdr.{os.getpid()}"
+    is_tty = sys.stdout.isatty()
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp, dst.open("wb") as out:
-            shutil.copyfileobj(resp, out, length=256 * 1024)
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"Failed downloading {url}: {e}") from e
+        # Prefer macOS built-in curl for reliable TLS and redirects, streaming clean % progress
+        if shutil.which("curl"):
+            proc = subprocess.Popen(
+                ["curl", "-fsSL", "--retry", "3", "-D", str(hdr_path), url],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None
+            total = 0
+            downloaded = 0
+            last_pct = -1
+            last_mb_bucket = -1
+            try:
+                with tmp_dst.open("wb") as out:
+                    while True:
+                        chunk = proc.stdout.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        downloaded += len(chunk)
+                        if total <= 0:
+                            total = _parse_final_content_length(hdr_path)
+                        if total > 0:
+                            pct = min(100, (downloaded * 100) // total)
+                            if pct > last_pct:
+                                if is_tty:
+                                    sys.stdout.write(f"\r[nvgpu-fw] Downloading {label}: {pct}%")
+                                    sys.stdout.flush()
+                                else:
+                                    print(f"[nvgpu-fw] Downloading {label}: {pct}%", flush=True)
+                                last_pct = pct
+                        else:
+                            mb_bucket = downloaded // (5 * 1024 * 1024)
+                            if mb_bucket > last_mb_bucket and mb_bucket > 0:
+                                mb = downloaded // (1024 * 1024)
+                                if is_tty:
+                                    sys.stdout.write(f"\r[nvgpu-fw] Downloading {label}: {mb} MB")
+                                    sys.stdout.flush()
+                                else:
+                                    print(f"[nvgpu-fw] Downloading {label}: {mb} MB", flush=True)
+                                last_mb_bucket = mb_bucket
+            finally:
+                if is_tty and (last_pct >= 0 or last_mb_bucket > 0):
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                proc.stdout.close()
+                stderr_data = proc.stderr.read() if proc.stderr is not None else b""
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                rc = proc.wait()
+            if rc == 0 and tmp_dst.is_file() and tmp_dst.stat().st_size > 0:
+                if total > 0 and last_pct < 100:
+                    print(f"[nvgpu-fw] Downloading {label}: 100%", flush=True)
+                os.replace(tmp_dst, dst)
+                return
+            err_tail = stderr_data.decode("utf-8", errors="replace").strip()
+            detail = f": {err_tail}" if err_tail else ""
+            raise RuntimeError(f"curl failed (exit {rc}) downloading {url}{detail}")
+
+        req = urllib.request.Request(url, headers={"User-Agent": "nvgpu-macos-setup/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp, tmp_dst.open("wb") as out:
+                cl_hdr = resp.headers.get("Content-Length") or ""
+                total = int(cl_hdr) if cl_hdr.isdigit() else 0
+                downloaded = 0
+                last_pct = -1
+                last_mb_bucket = -1
+                try:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            pct = min(100, (downloaded * 100) // total)
+                            if pct > last_pct:
+                                if is_tty:
+                                    sys.stdout.write(f"\r[nvgpu-fw] Downloading {label}: {pct}%")
+                                    sys.stdout.flush()
+                                else:
+                                    print(f"[nvgpu-fw] Downloading {label}: {pct}%", flush=True)
+                                last_pct = pct
+                        else:
+                            mb_bucket = downloaded // (5 * 1024 * 1024)
+                            if mb_bucket > last_mb_bucket and mb_bucket > 0:
+                                mb = downloaded // (1024 * 1024)
+                                if is_tty:
+                                    sys.stdout.write(f"\r[nvgpu-fw] Downloading {label}: {mb} MB")
+                                    sys.stdout.flush()
+                                else:
+                                    print(f"[nvgpu-fw] Downloading {label}: {mb} MB", flush=True)
+                                last_mb_bucket = mb_bucket
+                finally:
+                    if is_tty and (last_pct >= 0 or last_mb_bucket > 0):
+                        sys.stdout.write("\n")
+                        sys.stdout.flush()
+            if total > 0 and last_pct < 100 and tmp_dst.is_file() and tmp_dst.stat().st_size > 0:
+                print(f"[nvgpu-fw] Downloading {label}: 100%", flush=True)
+            os.replace(tmp_dst, dst)
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"Failed downloading {url}: {e}") from e
+    finally:
+        tmp_dst.unlink(missing_ok=True)
+        hdr_path.unlink(missing_ok=True)
 
 
 def extract_c_bindata_arrays(c_text: str) -> dict[str, tuple[int, bytes]]:
@@ -264,7 +405,7 @@ def install_bindata(fw_dir: Path, nv_ver: str, open_gpu_dir: Path | None, tmp: P
             if label not in parsed:
                 raise RuntimeError(f"Label {label} not found in {c_path.name}")
             sz, blob = parsed[label]
-            (fw_dir / out_name).write_bytes(blob)
+            _atomic_write_bytes(fw_dir / out_name, blob)
             print(f"[nvgpu-fw]   wrote {out_name:24s} ({sz:,} bytes)")
 
     desc = (fw_dir / "gb202_boot_desc.bin").read_bytes()
@@ -443,9 +584,8 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = Non
                     if src is None:
                         continue
                     dst = fw_dir / out_name
-                    with dst.open("wb") as out_f:
-                        shutil.copyfileobj(src, out_f, length=512 * 1024)
-                    print(f"[nvgpu-fw]   wrote {out_name:24s} ({dst.stat().st_size:,} bytes)")
+                    written = _atomic_write_stream(dst, src)
+                    print(f"[nvgpu-fw]   wrote {out_name:24s} ({written:,} bytes)")
                     extracted.add(out_name)
                     if not build_vm_overlay and len(extracted) == len(targets):
                         break
@@ -574,7 +714,7 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = Non
             saved_ov = vm_dir / "nvidia_overlay.cpio.zst"
             saved_ov_tmp = vm_dir / ".nvidia_overlay.cpio.zst.tmp"
             shutil.copyfile(ov_zst, saved_ov_tmp)
-            os.chmod(saved_ov_tmp, 0o644)
+            os.chmod(saved_ov_tmp, 0o664)
             saved_ov_tmp.replace(saved_ov)
 
             out_initrd = vm_dir / "initrd_vkd.cpio"
@@ -584,7 +724,7 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = Non
                     shutil.copyfileobj(bf, out_f, length=1024 * 1024)
                 with saved_ov.open("rb") as of:
                     shutil.copyfileobj(of, out_f, length=1024 * 1024)
-            os.chmod(out_tmp, 0o644)
+            os.chmod(out_tmp, 0o664)
             out_tmp.replace(out_initrd)
             print(
                 f"[nvgpu-fw]   wrote initrd_vkd.cpio          ({out_initrd.stat().st_size:,} bytes, "
@@ -623,7 +763,7 @@ def relink_vm_initrd(vm_dir: Path) -> bool:
                         f.seek(f1_sz)
                         with ov_tmp.open("wb") as ov_f:
                             shutil.copyfileobj(f, ov_f, length=1024 * 1024)
-                        os.chmod(ov_tmp, 0o644)
+                        os.chmod(ov_tmp, 0o664)
                         ov_tmp.replace(saved_ov)
                 finally:
                     del c_arr
@@ -638,7 +778,7 @@ def relink_vm_initrd(vm_dir: Path) -> bool:
             shutil.copyfileobj(bf, out_f, length=1024 * 1024)
         with saved_ov.open("rb") as of:
             shutil.copyfileobj(of, out_f, length=1024 * 1024)
-    os.chmod(out_tmp, 0o644)
+    os.chmod(out_tmp, 0o664)
     out_tmp.replace(out_initrd)
     print(f"[nvgpu-fw] Relinked {out_initrd} ({out_initrd.stat().st_size:,} bytes) from updated initrd_base.cpio.zst")
     return True
@@ -696,8 +836,9 @@ def main(argv: list[str]) -> int:
             src = src_dir / name
             if not src.is_file():
                 raise RuntimeError(f"Missing {src}")
-            shutil.copy2(src, fw_dir / name)
-            print(f"[nvgpu-fw]   copied {name:24s} ({src.stat().st_size:,} bytes)")
+            with src.open("rb") as src_f:
+                written = _atomic_write_stream(fw_dir / name, src_f)
+            print(f"[nvgpu-fw]   copied {name:24s} ({written:,} bytes)")
     else:
         with tempfile.TemporaryDirectory(prefix="nvgpu_fw_") as tmp_s:
             tmp = Path(tmp_s)
@@ -725,9 +866,12 @@ def main(argv: list[str]) -> int:
     if missing:
         raise RuntimeError(f"Firmware extraction incomplete, missing: {', '.join(missing)}")
 
-    # Ensure world-readable permissions so non-root users running nvgpu-brokerd can read firmware
+    # Ensure world-readable and group-writable permissions so non-root admin users can read and update firmware
     for name in REQUIRED_FILES:
-        os.chmod(fw_dir / name, 0o644)
+        try:
+            os.chmod(fw_dir / name, 0o664)
+        except OSError:
+            pass
     print(f"[nvgpu-fw] OK: Installed {len(REQUIRED_FILES)} firmware files to {fw_dir}")
     return 0
 

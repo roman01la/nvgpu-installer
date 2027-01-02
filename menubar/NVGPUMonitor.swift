@@ -698,7 +698,9 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inUseDetailItem.isEnabled = false
         inUseDetailItem.isHidden = true
         fwDetailItem.isEnabled = false
-        kextNoticeItem.isEnabled = false
+        kextNoticeItem.target = self
+        kextNoticeItem.action = #selector(showWhatWentWrong)
+        kextNoticeItem.isEnabled = true
         kextNoticeItem.isHidden = true
         whatWentWrongItem.target = self
         whatWentWrongItem.isHidden = true
@@ -914,8 +916,18 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func tailFile(_ path: String, maxLines: Int = 25) -> String {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return "" }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        guard let fh = FileHandle(forReadingAtPath: path) else { return "" }
+        defer { try? fh.close() }
+        let endOffset = (try? fh.seekToEnd()) ?? 0
+        let startOffset = endOffset > 65536 ? endOffset - 65536 : 0
+        try? fh.seek(toOffset: startOffset)
+        let data = fh.readDataToEndOfFile()
+        let text = String(decoding: data, as: UTF8.self)
+        let lines = text.split(whereSeparator: \.isNewline).filter { raw in
+            let s = raw.trimmingCharacters(in: .whitespaces)
+            guard !s.isEmpty else { return false }
+            return !s.allSatisfy { $0 == "#" || $0 == "=" || $0 == "-" || $0 == " " }
+        }
         return lines.suffix(maxLines).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -1072,6 +1084,19 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func requestKextApprovalAndOpenPrivacySettings() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            _ = self.runAdminShell("/usr/bin/kmutil load -p /Library/Extensions/NVGPUDirect.kext || true")
+            DispatchQueue.main.async {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security") {
+                    NSWorkspace.shared.open(url)
+                }
+                self.refreshStatus()
+            }
+        }
+    }
+
     @objc private func showWhatWentWrong() {
         guard let prob = activeProblem() else { return }
         NSApp.activate(ignoringOtherApps: true)
@@ -1090,12 +1115,28 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scroll.documentView = tv
         alert.accessoryView = scroll
 
+        let logToOpen = prob.logPath.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? newestExistingLogPath()
+
+        if prob.isPersistentKextNotice {
+            alert.addButton(withTitle: "Approve in System Settings…")
+            alert.addButton(withTitle: "Close")
+            if logToOpen != nil {
+                alert.addButton(withTitle: "Open Full Log")
+            }
+            let resp = alert.runModal()
+            if resp == .alertFirstButtonReturn {
+                requestKextApprovalAndOpenPrivacySettings()
+            } else if let logPath = logToOpen, resp == .alertThirdButtonReturn {
+                NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+            }
+            return
+        }
+
         alert.addButton(withTitle: "OK")
-        let hasDismiss = !prob.isPersistentKextNotice && lastProblem != nil
+        let hasDismiss = lastProblem != nil
         if hasDismiss {
             alert.addButton(withTitle: "Dismiss Warning")
         }
-        let logToOpen = prob.logPath.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? newestExistingLogPath()
         if logToOpen != nil {
             alert.addButton(withTitle: "Open Full Log")
         }
@@ -1310,24 +1351,30 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var needsRebootForUpdate = false
         var detailMsg: String?
 
+        let kextApprovalSteps = """
+1. Click "Approve in System Settings…" below (authenticates `kmutil load` and opens System Settings → Privacy & Security).
+2. Scroll down to Security, click Allow (or Enable System Extensions…), and enter your Mac password so macOS rebuilds the Auxiliary Kernel Collection.
+3. Click Restart when System Settings finishes rebuilding.
+"""
+
         if isLoaded && !diskVersion.isEmpty {
             if !loadedVersion.isEmpty && loadedVersion != diskVersion {
                 needsRebootForUpdate = true
-                detailMsg = "NVGPUDirect.kext on disk is v\(diskVersion), while macOS is still running loaded v\(loadedVersion) from before the update.\n\nRestart your Mac once to activate the updated Auxiliary Kernel Collection."
+                detailMsg = "NVGPUDirect.kext on disk is v\(diskVersion), while macOS is still running loaded v\(loadedVersion) from before the update. Because ad-hoc kernel extensions are approved per binary version on Apple Silicon, macOS requires approving v\(diskVersion) before restarting:\n\n\(kextApprovalSteps)"
             } else if let dUUID = diskUUID, let lUUID = loadedUUID, dUUID != lUUID {
                 needsRebootForUpdate = true
-                detailMsg = "NVGPUDirect.kext in /Library/Extensions has a newer binary UUID than the currently running kernel extension.\n\nRestart your Mac once to activate the updated driver."
+                detailMsg = "NVGPUDirect.kext in /Library/Extensions has a newer binary than the currently running kernel extension. Because ad-hoc kernel extensions are approved per binary hash on Apple Silicon, approve the updated kext before restarting:\n\n\(kextApprovalSteps)"
             } else if attached && !diskPrimaryMatch.isEmpty && !livePrimaryMatch.isEmpty
                         && normalizeMatchTokens(diskPrimaryMatch) != normalizeMatchTokens(livePrimaryMatch) {
                 needsRebootForUpdate = true
-                detailMsg = "NVGPUDirect.kext's PCI match table in /Library/Extensions was updated since macOS booted.\n\nRestart your Mac once when convenient to load the updated Auxiliary Kernel Collection."
+                detailMsg = "NVGPUDirect.kext's PCI match table in /Library/Extensions was updated since macOS booted.\n\n\(kextApprovalSteps)"
             }
         }
 
         var needsLoadOrReboot = false
         if pciPresent && !attached && !diskVersion.isEmpty && !isLoaded {
             needsLoadOrReboot = true
-            detailMsg = "\(gpuModel) is detected on the Thunderbolt/USB4 PCIe bus, and NVGPUDirect.kext v\(diskVersion) is installed in /Library/Extensions, but the kernel extension is not active yet.\n\n1. Check System Settings → Privacy & Security and click Allow if prompted.\n2. Restart your Mac once to load NVGPUDirect.kext from the Auxiliary Kernel Collection."
+            detailMsg = "\(gpuModel) is detected on the Thunderbolt/USB4 PCIe bus, and NVGPUDirect.kext v\(diskVersion) is installed in /Library/Extensions, but the kernel extension is not active yet:\n\n\(kextApprovalSteps)"
         }
 
         return KextInspectionResult(
@@ -1767,9 +1814,15 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard isMenuCurrentlyOpen else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+            let setupProg = self.isInstallingRuntime ? self.latestSetupProgress() : nil
             let text = self.readVmTelemetryString() ?? self.readBrokerTelemetryString()
             DispatchQueue.main.async {
                 guard self.isMenuCurrentlyOpen else { return }
+                if self.isInstallingRuntime, let prog = setupProg {
+                    self.statusHeaderItem.title = prog.header
+                    self.fwDetailItem.title = prog.detail
+                    self.statusItem.button?.toolTip = prog.header
+                }
                 if let t = text {
                     self.telemetryDetailItem.title = t
                     self.telemetryDetailItem.isHidden = false
@@ -1802,18 +1855,52 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             && fm.fileExists(atPath: "\(nvgpuHome)/vm/initrd_vkd.cpio")
     }
 
-    private func latestSetupProgressSummary() -> String {
-        let last = tailFile(setupLog, maxLines: 6)
-        guard !last.isEmpty else { return "Installing NVIDIA Runtime & Firmware…" }
-        let lines = last.split(whereSeparator: \.isNewline).map { String($0).trimmingCharacters(in: .whitespaces) }
-        if let prog = lines.last(where: { !$0.isEmpty }) {
-            let clean = prog.replacingOccurrences(of: "[nvgpu-fw]", with: "").trimmingCharacters(in: .whitespaces)
-            if !clean.isEmpty {
-                let clipped = clean.count > 56 ? String(clean.prefix(55)) + "…" : clean
-                return "Setup: \(clipped)"
+    private func latestSetupProgress() -> (header: String, detail: String) {
+        let ver = currentAppVersion
+        let last = tailFile(setupLog, maxLines: 40)
+        guard !last.isEmpty else {
+            return ("Setup: Preparing NVIDIA Runtime (0%)", "Runtime: v\(ver) · Setup 0%")
+        }
+        let lines = last.split(whereSeparator: \.isNewline).map {
+            String($0).replacingOccurrences(of: "[nvgpu-fw]", with: "").trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
+
+        var targetLabel = "NVIDIA Runtime"
+        for line in lines.reversed() {
+            if line.hasPrefix("Downloading ") {
+                if line.contains("bindata") || line.contains("GB202") {
+                    targetLabel = "GSP Firmware"
+                } else if line.contains("NVIDIA-Linux") || line.contains(".run") {
+                    targetLabel = "NVIDIA Runtime"
+                }
+                break
             }
         }
-        return "Installing NVIDIA Runtime & Firmware…"
+
+        let pctRegex = try? NSRegularExpression(pattern: #"(\d+(?:\.\d+)?)%"#)
+        for line in lines.reversed() {
+            if line.contains("OK: Installed") || line.contains("=== NVGPU macOS Diagnostics ===") {
+                return ("Setup: Finalizing (100%)", "Runtime: v\(ver) · Setup 100%")
+            }
+            if line.contains("wrote initrd_vkd.cpio") || line.contains("Relinked ") {
+                return ("Setup: Building VM Image (98%)", "Runtime: v\(ver) · Setup 98%")
+            }
+            if line.contains("Extracting GSP blobs") || line.contains("wrote gsp_ga10x.bin") || line.contains("wrote ucodes_ga10x.bin") {
+                return ("Setup: Extracting Firmware & VM…", "Runtime: v\(ver) · Extracting…")
+            }
+            if let regex = pctRegex {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                let matches = regex.matches(in: line, range: nsRange)
+                if let m = matches.last, let numRange = Range(m.range(at: 1), in: line) {
+                    let pct = max(0, min(100, Int((Double(line[numRange]) ?? 0).rounded())))
+                    return ("Setup: Downloading \(targetLabel) (\(pct)%)", "Runtime: v\(ver) · Setup \(pct)%")
+                }
+            }
+            if line.hasPrefix("Downloading ") {
+                return ("Setup: Downloading \(targetLabel) (0%)", "Runtime: v\(ver) · Setup 0%")
+            }
+        }
+        return ("Setup: Preparing NVIDIA Runtime (0%)", "Runtime: v\(ver) · Setup 0%")
     }
 
     private func drawStatusIcon(for state: StatusIconState) -> NSImage {
@@ -1974,21 +2061,21 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 : []
             let fwOk = self.firmwareReady()
             let vmOk = self.vmReady()
-            let setupSummary = self.isInstallingRuntime ? self.latestSetupProgressSummary() : ""
+            let setupProg = self.isInstallingRuntime ? self.latestSetupProgress() : nil
 
             DispatchQueue.main.async {
                 if kextState.needsRebootForUpdate, let msg = kextState.detailMessage {
                     self.kextProblem = ProblemReport(
-                        title: "Restart Required to Finish NVGPUDirect.kext Update",
-                        summary: "Restart Mac to finish NVGPUDirect.kext update",
+                        title: "Approve & Restart to Finish NVGPUDirect.kext Update",
+                        summary: "Approve in Privacy & Security, then restart to finish kext update…",
                         detail: msg,
                         logPath: nil,
                         isPersistentKextNotice: true
                     )
                 } else if kextState.needsLoadOrReboot, let msg = kextState.detailMessage {
                     self.kextProblem = ProblemReport(
-                        title: "NVGPUDirect.kext Needs Reboot or Approval",
-                        summary: "Restart Mac to load NVGPUDirect.kext",
+                        title: "Approve & Restart to Load NVGPUDirect.kext",
+                        summary: "Approve in Privacy & Security, then restart to load NVGPUDirect.kext…",
                         detail: msg,
                         logPath: nil,
                         isPersistentKextNotice: true
@@ -2006,16 +2093,16 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
 
                 let ver = self.currentAppVersion
-                if fwOk && vmOk {
+                if let prog = setupProg {
+                    self.fwDetailItem.title = prog.detail
+                } else if fwOk && vmOk {
                     self.fwDetailItem.title = "Runtime: Ready (v\(ver) · NVIDIA 620.85.02)"
                 } else if fwOk && !vmOk {
                     self.fwDetailItem.title = "Runtime: v\(ver) · GSP OK · Linux VM Setup Needed"
                 } else if !fwOk && vmOk {
                     self.fwDetailItem.title = "Runtime: v\(ver) · Linux VM OK · GSP Missing"
                 } else {
-                    self.fwDetailItem.title = self.isInstallingRuntime
-                        ? "Runtime: v\(ver) · Downloading NVIDIA 620.85.02…"
-                        : "Runtime: v\(ver) · Missing (click Install / Update Runtime)"
+                    self.fwDetailItem.title = "Runtime: v\(ver) · Missing (click Install / Update Runtime)"
                 }
 
                 self.syncUpdateMenuItemTitle()
@@ -2048,15 +2135,19 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
 
                 if self.isInstallingRuntime {
+                    let prog = setupProg ?? self.latestSetupProgress()
                     self.setStatusIcon(
                         state: .installing,
-                        tooltip: "Downloading & extracting NVIDIA 620.85.02 GSP firmware and Linux VM overlay"
+                        tooltip: prog.header
                     )
-                    self.statusHeaderItem.title = setupSummary
+                    self.statusHeaderItem.title = prog.header
+                    self.fwDetailItem.title = prog.detail
                     self.stopEgpuItem.isEnabled = false
+                    self.setupFwItem.title = "Installing NVIDIA Runtime…"
                     self.setupFwItem.isEnabled = false
                     return
                 }
+                self.setupFwItem.title = "Install / Update NVIDIA Runtime & Firmware…"
                 self.setupFwItem.isEnabled = true
 
                 if !vPids.isEmpty || !bPids.isEmpty {
@@ -3293,11 +3384,16 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let newKextVer = installedKextVersion()
         if !oldKextVer.isEmpty && !newKextVer.isEmpty && oldKextVer != newKextVer {
-            showAlert(
-                title: "Updated to NVGPU v\(currentAppVersion) — Reboot Required",
-                message: "NVGPUDirect.kext was updated (v\(oldKextVer) → v\(newKextVer)). Reboot macOS once to activate the updated kernel extension.",
-                style: .informational
-            )
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "Updated to NVGPU v\(currentAppVersion) — Approve Kext & Restart"
+            alert.informativeText = "NVGPUDirect.kext was updated (v\(oldKextVer) → v\(newKextVer)). Because ad-hoc kernel extensions require per-version approval on Apple Silicon, click \"Approve in System Settings…\", click Allow in Privacy & Security to rebuild the kernel collection, and then restart your Mac."
+            alert.addButton(withTitle: "Approve in System Settings…")
+            alert.addButton(withTitle: "Later")
+            if alert.runModal() == .alertFirstButtonReturn {
+                requestKextApprovalAndOpenPrivacySettings()
+            }
         } else {
             showAlert(
                 title: "Updated to NVGPU v\(currentAppVersion)",

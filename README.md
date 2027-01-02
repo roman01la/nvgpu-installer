@@ -35,8 +35,7 @@ Because `NVGPUDirect.kext` is an ad-hoc / self-signed `arm64e` kernel extension,
 - Public clean package: `NVGPU-macOS-1.3.0-macOS15-arm64.pkg`
 - Local full package: `NVGPU-macOS-1.3.0-macOS15-arm64-full.pkg` (includes GSP firmware + prebuilt `initrd_vkd.cpio`)
 - **NVGPU Monitor** launches automatically in your menu bar when installation finishes and **automatically runs initial NVIDIA 620.85.02 runtime & GSP firmware setup** in the background on first launch.
-- If `NVGPUDirect.kext` is newly installed or upgraded, reboot once to activate the AuxKC. If v1.3.0 is already loaded, no reboot is needed.
-- If macOS shows *System Software Blocked*, open **System Settings → Privacy & Security** and click **Allow**.
+- **First-time install or kext version upgrade (e.g., `v1.2.x → v1.3.0`):** Open **System Settings → Privacy & Security**, click **Allow** (so macOS rebuilds the Auxiliary Kernel Collection), and **Restart** when prompted — or click **Approve in System Settings…** directly from **NVGPU Monitor**. If `NVGPUDirect.kext` v1.3.0 is already loaded, neither approval nor reboot is needed.
 
 ### Step 3: Play Directly from the Menu Bar
 - Wait for **NVGPU Monitor**'s automatic first-run NVIDIA runtime setup to show `Runtime: Ready` (or re-run manually anytime via **Install / Update NVIDIA Runtime & Firmware…**).
