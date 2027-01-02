@@ -343,6 +343,16 @@ cp "$ROOT/scripts/nvgpu_session.py" "$RT_HOME/share/nvgpu_session.py"
 cp "$COMPUTE_BOOTSTRAP" "$RT_HOME/share/compute_bootstrap.py"
 cp "$ROOT/scripts/Uninstall NVGPU.command" "$RT_HOME/Uninstall NVGPU.command"
 cp "$ROOT/README.md" "$RT_HOME/share/README.md"
+python3 - "$ROOT/blender-addon/nvgpu_egpu_render" "$RT_HOME/share/nvgpu_egpu_render.zip" <<'PY'
+import sys, zipfile
+from pathlib import Path
+
+src = Path(sys.argv[1]).resolve()
+out = Path(sys.argv[2]).resolve()
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for p in sorted(src.glob("*.py")):
+        zf.write(p, f"nvgpu_egpu_render/{p.name}")
+PY
 chmod 755 "$STAGE/runtime_root/usr/local/bin/nvgpu" \
           "$STAGE/runtime_root/usr/local/bin/nvgpu-clang-cuda" \
           "$RT_HOME/bin/nvgpu-clang-cuda" \

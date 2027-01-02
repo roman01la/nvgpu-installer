@@ -41,7 +41,7 @@ Gaming & System Commands:
   run --steam [args...]   Launch auto-detected Steam wrapper on the eGPU (nvidia-linux-d3d12 / nv-vm)
   run --steam-app <id>    Launch a Steam AppID on the eGPU
   run --wine <exe> [...]  Run a Windows executable in the detected Wine wrapper on the eGPU
-  blender [args...]       Launch Windows x64 Blender on the eGPU (Vulkan 1.4 viewport + Cycles CUDA/OptiX)
+  blender [args...]       Launch Windows x64 Blender on the eGPU, or manage native macOS Blender add-on (install-addon|uninstall-addon|addon-path)
   video <cmd> [args...]   Run a macOS app (ffmpeg, HandBrakeCLI) with Blackwell NVENC/NVDEC VideoToolbox acceleration
   desktop [opts]          Extend macOS desktop onto an external HDMI/DP monitor attached to the eGPU (--list, --only, --left)
   clean-displays [opts]   List or remove (--forget) stale virtual-display entries from macOS ColorSync
@@ -1126,7 +1126,130 @@ print(max(sys.argv[1:], key=sort_key))
 PY
 }
 
+discover_mac_blender_bin() {
+    local app_override="${1:-${NVGPU_MAC_BLENDER:-}}"
+    if [[ -n "$app_override" ]]; then
+        if [[ -x "$app_override/Contents/MacOS/Blender" ]]; then
+            printf '%s\n' "$app_override/Contents/MacOS/Blender"
+            return 0
+        elif [[ -x "$app_override" ]]; then
+            printf '%s\n' "$app_override"
+            return 0
+        fi
+    fi
+    local cand
+    for cand in \
+        "/Applications/Blender.app/Contents/MacOS/Blender" \
+        "$HOME/Applications/Blender.app/Contents/MacOS/Blender"; do
+        if [[ -x "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+resolve_blender_addon_zip() {
+    local installed_zip="$NVGPU_SHARE/nvgpu_egpu_render.zip"
+    if [[ -f "$installed_zip" ]]; then
+        printf '%s\n' "$installed_zip"
+        return 0
+    fi
+    local self_dir
+    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local src_dir="$self_dir/../blender-addon/nvgpu_egpu_render"
+    if [[ -d "$src_dir" ]]; then
+        local cache_zip="${XDG_CACHE_HOME:-$HOME/.cache}/nvgpu/nvgpu_egpu_render.zip"
+        mkdir -p "$(dirname "$cache_zip")"
+        python3 - "$src_dir" "$cache_zip" <<'PY'
+import sys, zipfile
+from pathlib import Path
+
+src = Path(sys.argv[1]).resolve()
+out = Path(sys.argv[2]).resolve()
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for p in sorted(src.glob("*.py")):
+        zf.write(p, f"nvgpu_egpu_render/{p.name}")
+PY
+        printf '%s\n' "$cache_zip"
+        return 0
+    fi
+    return 1
+}
+
+cmd_blender_addon() {
+    local action="$1"
+    shift
+    local app_arg="" save_prefs="1"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --app|--blender-app) app_arg="$2"; shift 2 ;;
+            --no-save-prefs) save_prefs="0"; shift ;;
+            *) echo "Unknown nvgpu blender $action option: $1" >&2; exit 2 ;;
+        esac
+    done
+
+    local addon_zip=""
+    if ! addon_zip="$(resolve_blender_addon_zip)"; then
+        echo "[nvgpu] Missing nvgpu_egpu_render.zip in $NVGPU_SHARE (reinstall NVGPU v1.3.0 .pkg)." >&2
+        return 1
+    fi
+    if [[ "$action" == "addon-path" ]]; then
+        printf '%s\n' "$addon_zip"
+        return 0
+    fi
+
+    local mac_blender=""
+    if ! mac_blender="$(discover_mac_blender_bin "$app_arg")"; then
+        echo "[nvgpu] Native macOS Blender.app not found in /Applications/Blender.app or ~/Applications/Blender.app." >&2
+        echo "[nvgpu] Pass --app /path/to/Blender.app or install manually from: $addon_zip" >&2
+        return 1
+    fi
+
+    if [[ "$action" == "install-addon" ]]; then
+        echo "[nvgpu] Installing NVGPU eGPU Renderer add-on into: $mac_blender"
+        "$mac_blender" -b --python-expr "
+import os, shutil, bpy
+if 'nvgpu_egpu_render' in bpy.context.preferences.addons:
+    bpy.ops.preferences.addon_disable(module='nvgpu_egpu_render')
+addons_dir = bpy.utils.user_resource('SCRIPTS', path='addons')
+if addons_dir:
+    existing = os.path.join(addons_dir, 'nvgpu_egpu_render')
+    if os.path.isdir(existing):
+        shutil.rmtree(existing)
+bpy.ops.preferences.addon_install(filepath=r'''$addon_zip''', overwrite=True)
+bpy.ops.preferences.addon_enable(module='nvgpu_egpu_render')
+if '''$save_prefs''' == '1':
+    bpy.ops.wm.save_userpref()
+assert 'nvgpu_egpu_render' in bpy.context.preferences.addons, 'nvgpu_egpu_render failed to enable'
+print('[nvgpu] Add-on installed and enabled: NVGPU eGPU (OptiX / CUDA / EEVEE)')
+"
+        echo "[nvgpu] Ready! Open Blender.app -> Render Properties -> Render Engine -> NVGPU eGPU (OptiX / CUDA / EEVEE)."
+        return 0
+    elif [[ "$action" == "uninstall-addon" ]]; then
+        echo "[nvgpu] Removing NVGPU eGPU Renderer add-on from: $mac_blender"
+        "$mac_blender" -b --python-expr "
+import bpy
+if 'nvgpu_egpu_render' in bpy.context.preferences.addons:
+    bpy.ops.preferences.addon_remove(module='nvgpu_egpu_render')
+    if '''$save_prefs''' == '1':
+        bpy.ops.wm.save_userpref()
+print('[nvgpu] Add-on removed cleanly.')
+"
+        return 0
+    fi
+}
+
 cmd_blender() {
+    case "${1:-}" in
+        install-addon|uninstall-addon|addon-path)
+            local sub="$1"
+            shift
+            cmd_blender_addon "$sub" "$@"
+            return $?
+            ;;
+    esac
+
     local blender_exe=""
     if ! blender_exe="$(discover_blender_exe)"; then
         cat >&2 <<EOF

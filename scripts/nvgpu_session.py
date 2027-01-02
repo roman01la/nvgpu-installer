@@ -294,6 +294,18 @@ def ensure_ngx_setup(wine_bin: str, prefix: Path | None, dll_root: Path | None, 
     cert_thumb = ""
     cert_blob_hex = ""
     if dll_root:
+        sys32_dir = prefix / "drive_c/windows/system32"
+        optix_src = dll_root / "x86_64-windows/nvoptix.dll"
+        if sys32_dir.is_dir() and optix_src.is_file():
+            optix_dst = sys32_dir / "nvoptix.dll"
+            try:
+                optix_bytes = optix_src.read_bytes()
+                if optix_dst.is_symlink() or not optix_dst.is_file() or optix_dst.read_bytes() != optix_bytes:
+                    tmp = sys32_dir / f".nvoptix.dll.tmp.{os.getpid()}"
+                    tmp.write_bytes(optix_bytes)
+                    os.replace(tmp, optix_dst)
+            except OSError:
+                pass
         ngx_dir.mkdir(parents=True, exist_ok=True)
         for fn in ("_nvngx.dll", "nvngx.dll"):
             src = dll_root / "x86_64-windows" / fn
