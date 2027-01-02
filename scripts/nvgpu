@@ -918,8 +918,8 @@ cmd_run() {
     local cx26_mode="${NVGPU_CX26_OPT:-${RTX5070_CX26_OPT:-auto}}"
     if [[ "$cx26_mode" != "0" && -z "${NVGPU_WINE_BIN:-}" && -x "$cx26_pkg/bin/wineserver" && -x "$cx26_pkg/lib/wine/x86_64-unix/wine" && -d "$wine_dir/lib/wine/x86_64-unix" ]]; then
         local ws_ver=""
-        ws_ver="$(DYLD_FALLBACK_LIBRARY_PATH="${fw:+$fw:}$wine_dir/lib:/usr/lib" "$wineserver_bin" --version 2>/dev/null || true)"
-        if [[ "$cx26_mode" == "1" || "$ws_ver" == "Wine 11.0"* ]]; then
+        ws_ver="$(DYLD_FALLBACK_LIBRARY_PATH="${fw:+$fw:}$wine_dir/lib:/usr/lib" "$wineserver_bin" --version 2>&1 || true)"
+        if [[ "$cx26_mode" == "1" || "$ws_ver" == *"Wine 11.0"* ]]; then
             local cx26_rt="$cache_base/wine-cx26-opt"
             if python3 - "$cx26_pkg" "$wine_dir" "$cx26_rt" <<'PY'
 import os, shutil, sys
