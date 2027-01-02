@@ -13,7 +13,7 @@ if [ "${NVGPU_ALLOW_UNSUPPORTED_OS:-0}" != "1" ]; then
     OS_VER="$(sw_vers -productVersion)"
     MAJOR="${OS_VER%%.*}"
     if [ "$MAJOR" != "15" ]; then
-        echo "NVGPUDirect.kext v1.2.4 is pinned to macOS 15.x (Sequoia / KPI 24.0); detected macOS $OS_VER." >&2
+        echo "NVGPUDirect.kext v1.3.0 is pinned to macOS 15.x (Sequoia / KPI 24.0); detected macOS $OS_VER." >&2
         echo "Refusing to install a mismatched kext that could block boot." >&2
         exit 1
     fi

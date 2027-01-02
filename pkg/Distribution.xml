@@ -16,7 +16,7 @@
         var ver = system.version.ProductVersion;
         if (system.compareVersions(ver, "15.0") < 0 || system.compareVersions(ver, "16.0") >= 0) {
             my.result.title = "Unsupported macOS Version (" + ver + ")";
-            my.result.message = "NVGPUDirect.kext v1.2.4 is built against the macOS 15.x (Sequoia, KPI 24.0) kernel ABI. " +
+            my.result.message = "NVGPUDirect.kext v1.3.0 is built against the macOS 15.x (Sequoia, KPI 24.0) kernel ABI. " +
                 "Installing a mismatched kext on a different major macOS release can prevent booting. " +
                 "Please use a build matching macOS " + ver + ".";
             my.result.type = "Fatal";
@@ -35,7 +35,7 @@
 
     <choice id="choice_kext"
             title="NVGPUDirect Kernel Extension (arm64e)"
-            description="Installs NVGPUDirect.kext v1.2.4 into /Library/Extensions for RTX 50-series (Blackwell) USB4/Thunderbolt eGPUs. Requires Reduced Security + 'csrutil enable --without kext' (or SIP disabled) in Recovery OS."
+            description="Installs NVGPUDirect.kext v1.3.0 into /Library/Extensions for RTX 50-series (Blackwell) USB4/Thunderbolt eGPUs. Requires Reduced Security + 'csrutil enable --without kext' (or SIP disabled) in Recovery OS."
             start_selected="true"
             enabled="false">
         <pkg-ref id="com.local.nvgpu.kext"/>

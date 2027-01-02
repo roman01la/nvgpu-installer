@@ -3301,7 +3301,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             showAlert(
                 title: "Updated to NVGPU v\(currentAppVersion)",
-                message: "Update complete (from v\(oldAppVer)). NVGPUDirect.kext v\(newKextVer.isEmpty ? "1.2.4" : newKextVer) did not change, so no reboot is required."
+                message: "Update complete (from v\(oldAppVer)). NVGPUDirect.kext v\(newKextVer.isEmpty ? "1.3.0" : newKextVer) did not change, so no reboot is required."
             )
         }
     }
