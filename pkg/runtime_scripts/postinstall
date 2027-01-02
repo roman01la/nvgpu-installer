@@ -2,12 +2,27 @@
 set -eu
 
 NVGPU_HOME="/Library/Application Support/NVGPU"
-mkdir -p "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm" /usr/local/bin /usr/local/share/vulkan/icd.d
+mkdir -p "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm" /usr/local/bin
 chmod 755 "$NVGPU_HOME" "$NVGPU_HOME/bin" "$NVGPU_HOME/lib" "$NVGPU_HOME/share"
 chown root:admin "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm" 2>/dev/null || true
 chmod 775 "$NVGPU_HOME/firmware" "$NVGPU_HOME/vm"
 chmod 755 /usr/local/bin/nvgpu "$NVGPU_HOME/Uninstall NVGPU.command"
-chmod 644 /usr/local/share/vulkan/icd.d/nouveau_icd.json
+
+# Clean up retired Mesa NVK files from pre-1.3.0 installations so no broken ICD JSON remains
+rm -f /usr/local/share/vulkan/icd.d/nouveau_icd.json \
+      "$NVGPU_HOME/share/nouveau_icd.json" \
+      "$NVGPU_HOME/lib/libvulkan_nouveau.dylib" \
+      "$NVGPU_HOME/lib/libSPIRV-Tools.dylib" \
+      "$NVGPU_HOME/bin/nvk-shaderd"
+
+# If NVGPUAudio.driver was previously enabled in /Library/Audio/Plug-Ins/HAL, refresh it automatically on upgrade
+if [ -d "/Library/Audio/Plug-Ins/HAL/NVGPUAudio.driver" ] && [ -d "$NVGPU_HOME/share/NVGPUAudio.driver" ]; then
+    rm -rf "/Library/Audio/Plug-Ins/HAL/NVGPUAudio.driver"
+    cp -R "$NVGPU_HOME/share/NVGPUAudio.driver" "/Library/Audio/Plug-Ins/HAL/NVGPUAudio.driver"
+    chown -R root:wheel "/Library/Audio/Plug-Ins/HAL/NVGPUAudio.driver" 2>/dev/null || true
+    chmod -R 755 "/Library/Audio/Plug-Ins/HAL/NVGPUAudio.driver" 2>/dev/null || true
+    launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || true
+fi
 
 # On .pkg upgrades, automatically relink updated initrd_base.cpio.zst with any existing NVIDIA 620.85.02 overlay
 if [ -f "$NVGPU_HOME/share/nvgpu_firmware.py" ] && [ -f "$NVGPU_HOME/vm/initrd_base.cpio.zst" ]; then

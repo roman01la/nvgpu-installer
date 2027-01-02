@@ -1,9 +1,31 @@
 import Cocoa
 import CryptoKit
+import Darwin
 import Foundation
 import IOKit
+import IOKit.kext
 import IOKit.pwr_mgt
+import MachO
+import ServiceManagement
 import UniformTypeIdentifiers
+
+private struct ProblemReport: Equatable {
+    let title: String
+    let summary: String
+    let detail: String
+    let logPath: String?
+    let isPersistentKextNotice: Bool
+}
+
+private struct KextInspectionResult: Equatable {
+    let attached: Bool
+    let pciPresent: Bool
+    let gpuModelName: String
+    let needsRebootForUpdate: Bool
+    let needsLoadOrReboot: Bool
+    let detailMessage: String?
+    let directClientNames: [String]
+}
 
 private struct SteamWrapper: Equatable {
     let appPath: String
@@ -34,12 +56,34 @@ private struct GitHubReleaseInfo: Equatable {
 final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var mainMenu: NSMenu!
-    private var pollTimer: Timer?
+    private var openMenuTelemetryTimer: Timer?
     private var updateTimer: Timer?
+
+    private var hotplugNotifyPort: IONotificationPortRef?
+    private var hotplugAddedIter: io_iterator_t = 0
+    private var hotplugRemovedIter: io_iterator_t = 0
+
+    private var tmpWatchFD: Int32 = -1
+    private var tmpWatchSource: DispatchSourceFileSystemObject?
+    private var lastSocketSignature: String = ""
+    private var pendingSocketRefreshWork: DispatchWorkItem?
+
+    private var hudShmPtr: UnsafeMutableRawPointer?
+    private var hudShmSize: Int = 0
+    private var hudActiveIncremented = false
+    private var startingClearWork: DispatchWorkItem?
+    private var bootCrashPausedAutoStart = false
+    private var lastProblem: ProblemReport?
+    private var kextProblem: ProblemReport?
+    private var isMenuCurrentlyOpen = false
 
     private let statusHeaderItem = NSMenuItem(title: "Checking eGPU status…", action: nil, keyEquivalent: "")
     private let hwDetailItem = NSMenuItem(title: "Hardware: —", action: nil, keyEquivalent: "")
+    private let telemetryDetailItem = NSMenuItem(title: "Telemetry: —", action: nil, keyEquivalent: "")
+    private let inUseDetailItem = NSMenuItem(title: "In use by —", action: nil, keyEquivalent: "")
     private let fwDetailItem = NSMenuItem(title: "Runtime: —", action: nil, keyEquivalent: "")
+    private let kextNoticeItem = NSMenuItem(title: "Restart Mac to finish NVGPUDirect.kext update", action: nil, keyEquivalent: "")
+    private let whatWentWrongItem = NSMenuItem(title: "What Went Wrong…", action: #selector(showWhatWentWrong), keyEquivalent: "")
 
     private let launchSteamItem = NSMenuItem(title: "Launch Steam on eGPU", action: #selector(launchSteamOnEGPU), keyEquivalent: "")
     private let launchGameMenuItem = NSMenuItem(title: "Launch Game on eGPU", action: nil, keyEquivalent: "")
@@ -50,10 +94,20 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let computeSub = NSMenu()
     private let computeStartStopItem = NSMenuItem(title: "Start Compute VM", action: #selector(toggleComputeVM), keyEquivalent: "")
     private let computeInitItem = NSMenuItem(title: "Initialize Python/PyTorch Compute Runtime…", action: #selector(initComputeRuntime), keyEquivalent: "")
+    private let computeProfileMenuItem = NSMenuItem(title: "Install Compute Profile", action: nil, keyEquivalent: "")
+    private let computeProfileSub = NSMenu()
+    private let computeLlamaServerItem = NSMenuItem(title: "Launch Hybrid LLM Server (8080)…", action: #selector(launchHybridLLMServer), keyEquivalent: "")
     private let computeShellItem = NSMenuItem(title: "Open Compute Shell (Terminal)", action: #selector(openComputeShell), keyEquivalent: "")
     private let computeJupyterItem = NSMenuItem(title: "Launch JupyterLab (localhost:8888)", action: #selector(launchJupyterLab), keyEquivalent: "")
     private let computeComfyItem = NSMenuItem(title: "Launch ComfyUI (localhost:8188)", action: #selector(launchComfyUI), keyEquivalent: "")
     private let copyCudaEnvItem = NSMenuItem(title: "Copy CUDA 13 Shell Environment", action: #selector(copyCudaEnv), keyEquivalent: "")
+    private let displayAudioMenuItem = NSMenuItem(title: "External Monitor & Audio", action: nil, keyEquivalent: "")
+    private let displayAudioSub = NSMenu()
+    private let extendDesktopItem = NSMenuItem(title: "Extend Desktop to eGPU Monitor", action: #selector(toggleExternalDesktop), keyEquivalent: "")
+    private let probeMonitorsItem = NSMenuItem(title: "List Connected eGPU Monitors…", action: #selector(probeExternalMonitors), keyEquivalent: "")
+    private let cleanDisplaysItem = NSMenuItem(title: "Clean Stale Virtual Displays…", action: #selector(cleanStaleDisplays), keyEquivalent: "")
+    private let toggleSoundItem = NSMenuItem(title: "Enable HDMI / DisplayPort Audio", action: #selector(toggleHdmiDpAudio), keyEquivalent: "")
+    private let copyVideoCmdItem = NSMenuItem(title: "Copy VideoToolbox (NVENC/NVDEC) Command", action: #selector(copyVideoToolboxCmd), keyEquivalent: "")
     private let stopEgpuItem = NSMenuItem(title: "Stop eGPU Safely (SIGTERM)", action: #selector(stopEgpuSafely), keyEquivalent: "")
     private let setupFwItem = NSMenuItem(title: "Install / Update NVIDIA Runtime & Firmware…", action: #selector(setupFirmwareManual), keyEquivalent: "")
     private let checkUpdatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdatesManual), keyEquivalent: "")
@@ -100,10 +154,14 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let nvgpuHome = "/Library/Application Support/NVGPU"
     private let nvgpuCli = "/usr/local/bin/nvgpu"
+    private let kextBundleId = "com.local.driver.NVGPUDirect"
     private let kextInfoPlist = "/Library/Extensions/NVGPUDirect.kext/Contents/Info.plist"
+    private let kextExecutablePath = "/Library/Extensions/NVGPUDirect.kext/Contents/MacOS/NVGPUDirect"
     private let sessionLog = "/tmp/nvgpu_session.log"
     private let setupLog = "/tmp/nvgpu_setup.log"
     private let updateLog = "/tmp/nvgpu_update.log"
+    private let vkdSock = "/tmp/nvk_vkd.sock"
+    private let brokerSock = "/tmp/nvgpu_rtx5070.sock"
     private let computeSock = "/tmp/nvgpu_compute.sock"
     private let candidateLogs = [
         "/tmp/nvgpu_session.log",
@@ -112,6 +170,8 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         "/tmp/sikarugir-rtx5070-nv-vm.log",
         "/tmp/nvgpu_broker.log",
         "/tmp/nvgpu_broker_sikarugir.log",
+        "/tmp/nvgpu_desktop.log",
+        "/tmp/nvgpu_audiod.log",
         "/tmp/nvgpu_setup.log",
         "/tmp/nvgpu_update.log",
     ]
@@ -126,6 +186,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case active
         case setupNeeded
         case installing
+        case warning
     }
 
     private var iconCache: [StatusIconState: NSImage] = [:]
@@ -135,6 +196,9 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let cacheDirPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/com.local.nvgpu.monitor")
     private var updatedFromMarkerPath: String {
         return (cacheDirPath as NSString).appendingPathComponent("updated_from.txt")
+    }
+    private var startingBootMarkerPath: String {
+        return (cacheDirPath as NSString).appendingPathComponent("starting_boot_session.txt")
     }
 
     private var currentAppVersion: String {
@@ -147,27 +211,53 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         loadSettings()
+        migrateAndSyncLoginItemOnLaunch()
+        checkBootCrashCircuitBreaker()
         refreshSteamDiscovery()
         setupMenu()
         registerSleepProtection()
+        registerHotplugNotifications()
+        registerSocketDirectoryMonitor()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleWorkspaceWake),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
         refreshStatus()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.refreshStatus()
-        }
         updateTimer = Timer.scheduledTimer(withTimeInterval: 21600.0, repeats: true) { [weak self] _ in
             self?.performBackgroundUpdateTick()
         }
+        updateTimer?.tolerance = 600.0
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self = self else { return }
             self.handlePostUpdateBannerIfNeeded()
-            self.triggerInitialRuntimeSetupIfNeeded()
+            if !self.bootCrashPausedAutoStart {
+                self.triggerInitialRuntimeSetupIfNeeded()
+            }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        pollTimer?.invalidate()
+        stopOpenMenuTelemetry()
+        clearGpuStartingMarker()
         updateTimer?.invalidate()
+        pendingSocketRefreshWork?.cancel()
+        tmpWatchSource?.cancel()
+        tmpWatchSource = nil
+        if hotplugAddedIter != 0 {
+            IOObjectRelease(hotplugAddedIter)
+            hotplugAddedIter = 0
+        }
+        if hotplugRemovedIter != 0 {
+            IOObjectRelease(hotplugRemovedIter)
+            hotplugRemovedIter = 0
+        }
+        if let hpPort = hotplugNotifyPort {
+            IONotificationPortDestroy(hpPort)
+            hotplugNotifyPort = nil
+        }
         if let dir = stagedUpdateDirPath {
             try? FileManager.default.removeItem(atPath: dir)
         }
@@ -185,12 +275,27 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func handleWorkspaceWake() {
+        refreshStatus()
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         if menu === mainMenu {
+            isMenuCurrentlyOpen = true
             loadSettings()
+            syncLoginItemMenuState()
             refreshSteamDiscovery()
             syncSettingsMenuState()
             rebuildSteamMenus()
+            refreshStatus()
+            startOpenMenuTelemetry()
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if menu === mainMenu {
+            isMenuCurrentlyOpen = false
+            stopOpenMenuTelemetry()
         }
     }
 
@@ -232,6 +337,9 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ]
         if let customApp = settings["steam_app"], !customApp.isEmpty {
             lines.append("steam_app=\(customApp)")
+        }
+        if let loginPref = settings["launch_at_login"], !loginPref.isEmpty {
+            lines.append("launch_at_login=\(loginPref)")
         }
         let body = lines.joined(separator: "\n") + "\n"
         try? body.write(toFile: settingsPath, atomically: true, encoding: .utf8)
@@ -585,10 +693,22 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         statusHeaderItem.isEnabled = false
         hwDetailItem.isEnabled = false
+        telemetryDetailItem.isEnabled = false
+        telemetryDetailItem.isHidden = true
+        inUseDetailItem.isEnabled = false
+        inUseDetailItem.isHidden = true
         fwDetailItem.isEnabled = false
+        kextNoticeItem.isEnabled = false
+        kextNoticeItem.isHidden = true
+        whatWentWrongItem.target = self
+        whatWentWrongItem.isHidden = true
         menu.addItem(statusHeaderItem)
         menu.addItem(hwDetailItem)
+        menu.addItem(telemetryDetailItem)
+        menu.addItem(inUseDetailItem)
         menu.addItem(fwDetailItem)
+        menu.addItem(kextNoticeItem)
+        menu.addItem(whatWentWrongItem)
         menu.addItem(NSMenuItem.separator())
 
         launchSteamItem.target = self
@@ -599,23 +719,57 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(steamInstallMenuItem)
         rebuildSteamMenus()
 
-        // Compute (PyTorch / Triton / CUDA 13) submenu
+        // Compute (PyTorch / Triton / CUDA 13 / Hybrid LLM) submenu
         computeStartStopItem.target = self
         computeInitItem.target = self
+        computeLlamaServerItem.target = self
         computeShellItem.target = self
         computeJupyterItem.target = self
         computeComfyItem.target = self
         copyCudaEnvItem.target = self
+
+        let profileSpecs: [(String, String)] = [
+            ("Core PyTorch + Triton", "default"),
+            ("ComfyUI", "comfyui"),
+            ("JupyterLab", "jupyter"),
+            ("vLLM", "vllm"),
+        ]
+        for (label, prof) in profileSpecs {
+            let pItem = NSMenuItem(title: label, action: #selector(installComputeProfile(_:)), keyEquivalent: "")
+            pItem.target = self
+            pItem.representedObject = prof
+            computeProfileSub.addItem(pItem)
+        }
+        computeProfileMenuItem.submenu = computeProfileSub
+
         computeSub.addItem(computeStartStopItem)
         computeSub.addItem(computeShellItem)
         computeSub.addItem(NSMenuItem.separator())
+        computeSub.addItem(computeLlamaServerItem)
         computeSub.addItem(computeJupyterItem)
         computeSub.addItem(computeComfyItem)
         computeSub.addItem(NSMenuItem.separator())
         computeSub.addItem(computeInitItem)
+        computeSub.addItem(computeProfileMenuItem)
         computeSub.addItem(copyCudaEnvItem)
         computeMenuItem.submenu = computeSub
         menu.addItem(computeMenuItem)
+
+        // External Monitor (HDMI/DP Scanout) & CoreAudio HDA + VideoToolbox submenu
+        extendDesktopItem.target = self
+        probeMonitorsItem.target = self
+        cleanDisplaysItem.target = self
+        toggleSoundItem.target = self
+        copyVideoCmdItem.target = self
+        displayAudioSub.addItem(extendDesktopItem)
+        displayAudioSub.addItem(probeMonitorsItem)
+        displayAudioSub.addItem(cleanDisplaysItem)
+        displayAudioSub.addItem(NSMenuItem.separator())
+        displayAudioSub.addItem(toggleSoundItem)
+        displayAudioSub.addItem(NSMenuItem.separator())
+        displayAudioSub.addItem(copyVideoCmdItem)
+        displayAudioMenuItem.submenu = displayAudioSub
+        menu.addItem(displayAudioMenuItem)
 
         stopEgpuItem.target = self
         stopEgpuItem.isEnabled = false
@@ -689,7 +843,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(autoUpdateItem)
 
         loginItem.target = self
-        loginItem.state = FileManager.default.fileExists(atPath: launchAgentPath) ? .on : .off
+        syncLoginItemMenuState()
         menu.addItem(loginItem)
 
         syncSettingsMenuState()
@@ -779,14 +933,852 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func vmPids() -> [Int32] { return pidsForProcess("nv-vm") }
     private func brokerPids() -> [Int32] { return pidsForProcess("nvgpu-brokerd") }
+    private func desktopPids() -> [Int32] { return pidsForProcess("nvgpu-desktop") }
+    private func audiodPids() -> [Int32] { return pidsForProcess("nvgpu-audiod") }
 
     private func isEgpuIdleForMaintenance() -> Bool {
         return vmPids().isEmpty && brokerPids().isEmpty && !isStartingSession && !isInstallingRuntime && !isCheckingOrInstallingUpdate
     }
 
-    private func kextAttached() -> Bool {
-        let (rc, out) = runShell(["/usr/sbin/ioreg", "-c", "NVGPUDriver", "-r", "-l"])
-        return rc == 0 && out.contains("NVGPUDriver")
+    // MARK: - Boot-Crash Circuit Breaker (kern.bootsessionuuid), Problems & Native IOKit/Kext Inspection
+
+    @_silgen_name("proc_pidpath")
+    private static func c_proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ buffersize: UInt32) -> Int32
+
+    @_silgen_name("OSAtomicAdd32Barrier")
+    private static func c_atomic_add32(_ amount: Int32, _ value: UnsafeMutablePointer<Int32>) -> Int32
+
+    private func currentBootSessionUUID() -> String {
+        var buf = [CChar](repeating: 0, count: 64)
+        var size = buf.count - 1
+        if sysctlbyname("kern.bootsessionuuid", &buf, &size, nil, 0) == 0 {
+            return String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
+    private func markGpuStarting(_ operationLabel: String) {
+        startingClearWork?.cancel()
+        startingClearWork = nil
+        let bootId = currentBootSessionUUID()
+        guard !bootId.isEmpty else { return }
+        try? FileManager.default.createDirectory(atPath: cacheDirPath, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let payload = "\(bootId)\n\(operationLabel)\n"
+        let fd = Darwin.open(startingBootMarkerPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        if fd >= 0 {
+            payload.withCString { ptr in
+                _ = Darwin.write(fd, ptr, strlen(ptr))
+            }
+            _ = Darwin.fsync(fd)
+            Darwin.close(fd)
+        }
+    }
+
+    private func scheduleClearGpuStartingMarker(afterSeconds delay: TimeInterval) {
+        startingClearWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.clearGpuStartingMarker()
+        }
+        startingClearWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func clearGpuStartingMarker() {
+        startingClearWork?.cancel()
+        startingClearWork = nil
+        if FileManager.default.fileExists(atPath: startingBootMarkerPath) {
+            try? FileManager.default.removeItem(atPath: startingBootMarkerPath)
+        }
+    }
+
+    private func checkBootCrashCircuitBreaker() {
+        guard FileManager.default.fileExists(atPath: startingBootMarkerPath),
+              let raw = try? String(contentsOfFile: startingBootMarkerPath, encoding: .utf8) else {
+            return
+        }
+        try? FileManager.default.removeItem(atPath: startingBootMarkerPath)
+        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let savedBoot = (lines.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedOp = lines.count > 1 && !lines[1].isEmpty ? lines[1] : "eGPU initialization"
+        let curBoot = currentBootSessionUUID()
+        if !savedBoot.isEmpty && !curBoot.isEmpty && savedBoot != curBoot {
+            bootCrashPausedAutoStart = true
+            recordProblem(
+                title: "macOS Restarted While Starting the eGPU",
+                summary: "Automatic startup paused after unexpected restart during \(savedOp)",
+                detail: "macOS went down during \"\(savedOp)\" in the previous boot session.\n\nAutomatic startup actions were paused for this boot to prevent a crash loop. Check your USB4/Thunderbolt cable and GPU power supply, then start manually from the menu when ready.",
+                logPath: newestExistingLogPath()
+            )
+        }
+    }
+
+    private func newestExistingLogPath() -> String? {
+        let fm = FileManager.default
+        var newestPath: String?
+        var newestDate: Date = .distantPast
+        for path in candidateLogs {
+            guard fm.fileExists(atPath: path),
+                  let attrs = try? fm.attributesOfItem(atPath: path),
+                  let mdate = attrs[.modificationDate] as? Date else { continue }
+            if mdate > newestDate {
+                newestDate = mdate
+                newestPath = path
+            }
+        }
+        return newestPath
+    }
+
+    private func recordProblem(title: String, summary: String, detail: String, logPath: String? = nil) {
+        DispatchQueue.main.async {
+            self.lastProblem = ProblemReport(
+                title: title,
+                summary: summary,
+                detail: detail,
+                logPath: logPath,
+                isPersistentKextNotice: false
+            )
+            self.syncProblemMenuState()
+            self.refreshStatus()
+        }
+    }
+
+    private func clearTransientProblem() {
+        DispatchQueue.main.async {
+            if self.lastProblem != nil {
+                self.lastProblem = nil
+                self.bootCrashPausedAutoStart = false
+                self.syncProblemMenuState()
+            }
+        }
+    }
+
+    private func activeProblem() -> ProblemReport? {
+        return lastProblem ?? kextProblem
+    }
+
+    private func syncProblemMenuState() {
+        if let kp = kextProblem {
+            kextNoticeItem.title = kp.summary
+            kextNoticeItem.isHidden = false
+        } else {
+            kextNoticeItem.isHidden = true
+        }
+        if let prob = activeProblem() {
+            whatWentWrongItem.title = "What Went Wrong…"
+            whatWentWrongItem.toolTip = prob.summary
+            whatWentWrongItem.isHidden = false
+        } else {
+            whatWentWrongItem.isHidden = true
+        }
+    }
+
+    @objc private func showWhatWentWrong() {
+        guard let prob = activeProblem() else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = prob.title
+        alert.informativeText = prob.summary
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 520, height: 200))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 505, height: 200))
+        tv.isEditable = false
+        tv.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        tv.string = prob.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        scroll.documentView = tv
+        alert.accessoryView = scroll
+
+        alert.addButton(withTitle: "OK")
+        let hasDismiss = !prob.isPersistentKextNotice && lastProblem != nil
+        if hasDismiss {
+            alert.addButton(withTitle: "Dismiss Warning")
+        }
+        let logToOpen = prob.logPath.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? newestExistingLogPath()
+        if logToOpen != nil {
+            alert.addButton(withTitle: "Open Full Log")
+        }
+
+        let resp = alert.runModal()
+        if hasDismiss && resp == .alertSecondButtonReturn {
+            clearTransientProblem()
+            refreshStatus()
+        } else if let logPath = logToOpen,
+                  (hasDismiss && resp == .alertThirdButtonReturn) || (!hasDismiss && resp == .alertSecondButtonReturn) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+        }
+    }
+
+    private func blackwellModelName(deviceId: UInt32) -> String? {
+        switch deviceId & 0xffff {
+        case 0x2b85: return "NVIDIA GeForce RTX 5090"
+        case 0x2b87: return "NVIDIA GeForce RTX 5090 D"
+        case 0x2bb1: return "NVIDIA RTX PRO 6000 Blackwell"
+        case 0x2bb4: return "NVIDIA RTX PRO 6000 Blackwell Max-Q"
+        case 0x2bb3: return "NVIDIA RTX PRO 5000 Blackwell"
+        case 0x2c02: return "NVIDIA GeForce RTX 5080"
+        case 0x2c05: return "NVIDIA GeForce RTX 5070 Ti"
+        case 0x2c31: return "NVIDIA RTX PRO 4500 Blackwell"
+        case 0x2c34: return "NVIDIA RTX PRO 4000 Blackwell"
+        case 0x2f04: return "NVIDIA GeForce RTX 5070"
+        case 0x2d04: return "NVIDIA GeForce RTX 5060 Ti"
+        case 0x2d05: return "NVIDIA GeForce RTX 5060"
+        case 0x2d30: return "NVIDIA RTX PRO 2000 Blackwell"
+        case 0x2d83: return "NVIDIA GeForce RTX 5050"
+        default:     return nil
+        }
+    }
+
+    private func readRegistryUInt32(_ entry: io_registry_entry_t, key: String, searchParents: Bool) -> UInt32 {
+        let cfObj: AnyObject?
+        if searchParents {
+            cfObj = IORegistryEntrySearchCFProperty(
+                entry,
+                kIOServicePlane,
+                key as CFString,
+                kCFAllocatorDefault,
+                IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+            ) as AnyObject?
+        } else {
+            cfObj = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        guard let data = cfObj as? Data, !data.isEmpty else { return 0 }
+        var val: UInt32 = 0
+        let count = min(data.count, 4)
+        _ = withUnsafeMutableBytes(of: &val) { dst in
+            data.copyBytes(to: UnsafeMutableRawBufferPointer(start: dst.baseAddress, count: count))
+        }
+        return val & 0xffff
+    }
+
+    private func extractDiskKextMachOUUID() -> Data? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: kextExecutablePath), options: .mappedIfSafe),
+              data.count >= 32 else { return nil }
+        let u32LE = { (off: Int) -> UInt32 in
+            guard off + 4 <= data.count else { return 0 }
+            return data.subdata(in: off..<(off + 4)).withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+        }
+        let u32BE = { (off: Int) -> UInt32 in
+            guard off + 4 <= data.count else { return 0 }
+            return UInt32(bigEndian: data.subdata(in: off..<(off + 4)).withUnsafeBytes { $0.load(as: UInt32.self) })
+        }
+
+        var sliceOff = 0
+        let magic = u32LE(0)
+        if magic == 0xbebafeca || magic == 0xcafebabe { // FAT_CIGAM / FAT_MAGIC
+            let nfat = Int(u32BE(4))
+            guard nfat > 0, 8 + nfat * 20 <= data.count else { return nil }
+            var picked = -1
+            for i in 0..<nfat {
+                let cputype = u32BE(8 + i * 20)
+                let off = Int(u32BE(8 + i * 20 + 8))
+                if cputype == 0x0100000c { // CPU_TYPE_ARM64
+                    picked = off
+                    break
+                }
+            }
+            guard picked >= 0 else { return nil }
+            sliceOff = picked
+        }
+
+        guard u32LE(sliceOff) == 0xfeedfacf else { return nil } // MH_MAGIC_64
+        let ncmds = Int(u32LE(sliceOff + 16))
+        var cmdOff = sliceOff + 32
+        for _ in 0..<ncmds {
+            guard cmdOff + 8 <= data.count else { break }
+            let cmd = u32LE(cmdOff)
+            let cmdsize = Int(u32LE(cmdOff + 4))
+            if cmdsize < 8 || cmdOff + cmdsize > data.count { break }
+            if cmd == 0x1b && cmdsize >= 24 { // LC_UUID
+                return data.subdata(in: (cmdOff + 8)..<(cmdOff + 24))
+            }
+            cmdOff += cmdsize
+        }
+        return nil
+    }
+
+    private func normalizeMatchTokens(_ raw: String) -> Set<String> {
+        return Set(raw.lowercased().split(whereSeparator: \.isWhitespace).map(String.init))
+    }
+
+    private func directUserClientNames(for service: io_service_t) -> [String] {
+        var iter: io_iterator_t = 0
+        guard IORegistryEntryGetChildIterator(service, kIOServicePlane, &iter) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iter) }
+
+        var names: [String] = []
+        var seen = Set<String>()
+        let selfPid = getpid()
+
+        while case let child = IOIteratorNext(iter), child != 0 {
+            defer { IOObjectRelease(child) }
+            guard let creator = IORegistryEntryCreateCFProperty(
+                child,
+                "IOUserClientCreator" as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue() as? String else { continue }
+
+            // Format: "pid 1234, procname"
+            guard creator.hasPrefix("pid ") else { continue }
+            let afterPid = creator.dropFirst(4)
+            let numStr = afterPid.prefix(while: { $0.isNumber })
+            guard let pid = Int32(numStr), pid > 1, pid != selfPid else { continue }
+
+            var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            let n = NVGPUMonitorApp.c_proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+            let baseName: String
+            if n > 0 {
+                baseName = (String(cString: pathBuf) as NSString).lastPathComponent
+            } else {
+                let parts = creator.split(separator: ",", maxSplits: 1)
+                baseName = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+            }
+            if baseName.isEmpty || baseName == "nv-vm" || baseName == "nvgpu-brokerd" || baseName == "nvgpu-ctl" || baseName == "NVGPU Monitor" {
+                continue
+            }
+            let pretty = NSRunningApplication(processIdentifier: pid)?.localizedName ?? baseName
+            if !pretty.isEmpty && !seen.contains(pretty) {
+                seen.insert(pretty)
+                names.append(pretty)
+            }
+        }
+        return names
+    }
+
+    private func inspectKextStateNative() -> KextInspectionResult {
+        var attached = false
+        var gpuModel = "Blackwell eGPU"
+        var livePrimaryMatch = ""
+        var directClients: [String] = []
+
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVGPUDriver"))
+        if svc != 0 {
+            attached = true
+            let devId = readRegistryUInt32(svc, key: "device-id", searchParents: true)
+            if let model = blackwellModelName(deviceId: devId) {
+                gpuModel = model
+            } else if devId != 0 {
+                gpuModel = String(format: "NVIDIA Blackwell GPU (0x%04x)", devId)
+            }
+            if let pm = IORegistryEntryCreateCFProperty(svc, "IOPCIPrimaryMatch" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String {
+                livePrimaryMatch = pm
+            }
+            directClients = directUserClientNames(for: svc)
+            IOObjectRelease(svc)
+        }
+
+        var pciPresent = attached
+        if !attached {
+            var pciIter: io_iterator_t = 0
+            if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &pciIter) == KERN_SUCCESS {
+                defer { IOObjectRelease(pciIter) }
+                while case let pci = IOIteratorNext(pciIter), pci != 0 {
+                    defer { IOObjectRelease(pci) }
+                    let vid = readRegistryUInt32(pci, key: "vendor-id", searchParents: false)
+                    guard vid == 0x10de else { continue }
+                    let did = readRegistryUInt32(pci, key: "device-id", searchParents: false)
+                    if let model = blackwellModelName(deviceId: did) {
+                        pciPresent = true
+                        gpuModel = model
+                        break
+                    } else if (did & 0xff00) == 0x2b00 || (did & 0xff00) == 0x2c00 || (did & 0xff00) == 0x2d00 || (did & 0xff00) == 0x2f00 {
+                        pciPresent = true
+                        gpuModel = String(format: "NVIDIA Blackwell GPU (0x%04x)", did)
+                        break
+                    }
+                }
+            }
+        }
+
+        let diskPlist = NSDictionary(contentsOfFile: kextInfoPlist)
+        let diskVersion = ((diskPlist?["CFBundleShortVersionString"] as? String) ?? (diskPlist?["CFBundleVersion"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var diskPrimaryMatch = ""
+        if let personalities = diskPlist?["IOKitPersonalities"] as? [String: Any],
+           let firstP = personalities.values.first as? [String: Any],
+           let pm = firstP["IOPCIPrimaryMatch"] as? String {
+            diskPrimaryMatch = pm
+        }
+        let diskUUID = extractDiskKextMachOUUID()
+
+        let loadedDict = (KextManagerCopyLoadedKextInfo([kextBundleId] as CFArray, nil)?.takeRetainedValue() as? [String: Any])?[kextBundleId] as? [String: Any]
+        let isLoaded = (loadedDict != nil)
+        let loadedVersion = ((loadedDict?["CFBundleVersion"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let loadedUUID = loadedDict?["OSBundleUUID"] as? Data
+
+        var needsRebootForUpdate = false
+        var detailMsg: String?
+
+        if isLoaded && !diskVersion.isEmpty {
+            if !loadedVersion.isEmpty && loadedVersion != diskVersion {
+                needsRebootForUpdate = true
+                detailMsg = "NVGPUDirect.kext on disk is v\(diskVersion), while macOS is still running loaded v\(loadedVersion) from before the update.\n\nRestart your Mac once to activate the updated Auxiliary Kernel Collection."
+            } else if let dUUID = diskUUID, let lUUID = loadedUUID, dUUID != lUUID {
+                needsRebootForUpdate = true
+                detailMsg = "NVGPUDirect.kext in /Library/Extensions has a newer binary UUID than the currently running kernel extension.\n\nRestart your Mac once to activate the updated driver."
+            } else if attached && !diskPrimaryMatch.isEmpty && !livePrimaryMatch.isEmpty
+                        && normalizeMatchTokens(diskPrimaryMatch) != normalizeMatchTokens(livePrimaryMatch) {
+                needsRebootForUpdate = true
+                detailMsg = "NVGPUDirect.kext's PCI match table in /Library/Extensions was updated since macOS booted.\n\nRestart your Mac once when convenient to load the updated Auxiliary Kernel Collection."
+            }
+        }
+
+        var needsLoadOrReboot = false
+        if pciPresent && !attached && !diskVersion.isEmpty && !isLoaded {
+            needsLoadOrReboot = true
+            detailMsg = "\(gpuModel) is detected on the Thunderbolt/USB4 PCIe bus, and NVGPUDirect.kext v\(diskVersion) is installed in /Library/Extensions, but the kernel extension is not active yet.\n\n1. Check System Settings → Privacy & Security and click Allow if prompted.\n2. Restart your Mac once to load NVGPUDirect.kext from the Auxiliary Kernel Collection."
+        }
+
+        return KextInspectionResult(
+            attached: attached,
+            pciPresent: pciPresent,
+            gpuModelName: gpuModel,
+            needsRebootForUpdate: needsRebootForUpdate,
+            needsLoadOrReboot: needsLoadOrReboot,
+            detailMessage: detailMsg,
+            directClientNames: directClients
+        )
+    }
+
+    private func discoverSessionClientPrograms(directClients: [String], vPids: [Int32], bPids: [Int32], isComputeMode: Bool) -> [String] {
+        var names = directClients
+        var seen = Set(directClients.map { $0.lowercased() })
+        guard !vPids.isEmpty || !bPids.isEmpty else { return names }
+
+        let ignoredWineExes: Set<String> = [
+            "services.exe", "winedevice.exe", "plugplay.exe", "rpcss.exe", "svchost.exe",
+            "explorer.exe", "conhost.exe", "rundll32.exe", "reg.exe", "cmd.exe",
+            "wineboot.exe", "winemenubuilder.exe", "start.exe",
+            "steamwebhelper.exe", "steamservice.exe", "steamerrorreporter.exe",
+            "crashreporter.exe", "crs-handler.exe",
+        ]
+
+        let (rc, out) = runShell(["/bin/ps", "-axo", "comm=,args="])
+        guard rc == 0 else { return names }
+
+        var sawSteam = false
+        let addUnique = { (label: String) in
+            let key = label.lowercased()
+            if !label.isEmpty && !seen.contains(key) {
+                seen.insert(key)
+                names.append(label)
+            }
+        }
+
+        for rawLine in out.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+
+            // 1. Wine / Windows game executables
+            if line.lowercased().contains(".exe") {
+                for tok in line.split(whereSeparator: \.isWhitespace) {
+                    let norm = String(tok).replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                    let base = (norm as NSString).lastPathComponent
+                    let low = base.lowercased()
+                    guard low.hasSuffix(".exe") else { continue }
+                    if low == "steam.exe" {
+                        sawSteam = true
+                    } else if !ignoredWineExes.contains(low) {
+                        addUnique(base)
+                    }
+                }
+            }
+
+            // 2. Compute VM guest commands via nvgpu-exec
+            if line.contains("nvgpu-exec") {
+                if line.contains("jupyter") {
+                    addUnique("JupyterLab")
+                } else if line.contains("ComfyUI") || line.contains("main.py --listen") {
+                    addUnique("ComfyUI")
+                } else if line.contains("vllm") {
+                    addUnique("vLLM")
+                } else if line.contains("/venv/bin/python") {
+                    addUnique("Python (CUDA 13)")
+                } else if line.contains("/opt/nvgpu/bin/uv") {
+                    addUnique("uv")
+                } else if line.contains("/bin/sh") {
+                    addUnique("Compute Shell")
+                }
+            }
+
+            // 3. Bare-metal / native macOS CUDA, display & VideoToolbox clients
+            if line.contains("llama-server") {
+                addUnique("llama-server")
+            } else if line.contains("llama-cli") || line.contains("llama-bench") {
+                addUnique("llama.cpp")
+            } else if line.contains("nvgpu-desktop") {
+                addUnique("External Display")
+            } else if line.contains("ffmpeg") && (line.contains("videotoolbox") || !vPids.isEmpty) {
+                addUnique("FFmpeg (NVENC/NVDEC)")
+            } else if line.contains("HandBrake") && !vPids.isEmpty {
+                addUnique("HandBrake (NVENC/NVDEC)")
+            }
+        }
+
+        if sawSteam {
+            addUnique("Steam")
+        }
+        if names.isEmpty && isComputeMode {
+            // Persistent warm Compute VM with no foreground nvgpu-exec process currently attached
+            return []
+        }
+        return names
+    }
+
+    // MARK: - Event-Driven Hotplug & Socket Watchers (Zero Background Polling)
+
+    private func registerHotplugNotifications() {
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        hotplugNotifyPort = port
+        IONotificationPortSetDispatchQueue(port, DispatchQueue.main)
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+
+        let callback: IOServiceMatchingCallback = { refCon, iterator in
+            while case let obj = IOIteratorNext(iterator), obj != 0 {
+                IOObjectRelease(obj)
+            }
+            guard let refCon = refCon else { return }
+            let app = Unmanaged<NVGPUMonitorApp>.fromOpaque(refCon).takeUnretainedValue()
+            app.refreshStatus()
+        }
+
+        if IOServiceAddMatchingNotification(
+            port,
+            kIOFirstMatchNotification,
+            IOServiceMatching("NVGPUDriver"),
+            callback,
+            selfPtr,
+            &hotplugAddedIter
+        ) == KERN_SUCCESS {
+            while case let obj = IOIteratorNext(hotplugAddedIter), obj != 0 {
+                IOObjectRelease(obj)
+            }
+        }
+
+        if IOServiceAddMatchingNotification(
+            port,
+            kIOTerminatedNotification,
+            IOServiceMatching("NVGPUDriver"),
+            callback,
+            selfPtr,
+            &hotplugRemovedIter
+        ) == KERN_SUCCESS {
+            while case let obj = IOIteratorNext(hotplugRemovedIter), obj != 0 {
+                IOObjectRelease(obj)
+            }
+        }
+    }
+
+    private func currentGpuSocketsSignature() -> String {
+        var parts: [String] = []
+        for path in [vkdSock, computeSock, brokerSock] {
+            var st = Darwin.stat()
+            if Darwin.lstat(path, &st) == 0 {
+                parts.append("\(path):\(st.st_ino)")
+            } else {
+                parts.append("\(path):0")
+            }
+        }
+        return parts.joined(separator: "|")
+    }
+
+    private func registerSocketDirectoryMonitor() {
+        lastSocketSignature = currentGpuSocketsSignature()
+        let fd = Darwin.open("/tmp", O_EVTONLY)
+        guard fd >= 0 else { return }
+        tmpWatchFD = fd
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete],
+            queue: .main
+        )
+        src.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            let sig = self.currentGpuSocketsSignature()
+            guard sig != self.lastSocketSignature else { return }
+            self.lastSocketSignature = sig
+            self.pendingSocketRefreshWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.refreshStatus()
+                if self?.isMenuCurrentlyOpen == true {
+                    self?.sampleOpenMenuTelemetry()
+                }
+            }
+            self.pendingSocketRefreshWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        }
+        src.setCancelHandler { [fd] in
+            Darwin.close(fd)
+        }
+        tmpWatchSource = src
+        src.resume()
+    }
+
+    // MARK: - Open-Menu-Only Live GPU Telemetry (nv-vm SHM & nvgpu-brokerd Probe)
+
+    private func startOpenMenuTelemetry() {
+        stopOpenMenuTelemetry()
+        sampleOpenMenuTelemetry()
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.sampleOpenMenuTelemetry()
+        }
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        openMenuTelemetryTimer = timer
+    }
+
+    private func stopOpenMenuTelemetry() {
+        openMenuTelemetryTimer?.invalidate()
+        openMenuTelemetryTimer = nil
+        detachVmHudShm()
+    }
+
+    private func detachVmHudShm() {
+        if let ptr = hudShmPtr {
+            if hudActiveIncremented {
+                let magic = ptr.load(fromByteOffset: 0x1000, as: UInt32.self)
+                let curActive = ptr.load(fromByteOffset: 0x1008, as: Int32.self)
+                if magic == 0x4E564844 && curActive > 0 {
+                    let activePtr = ptr.advanced(by: 0x1008).assumingMemoryBound(to: Int32.self)
+                    _ = NVGPUMonitorApp.c_atomic_add32(-1, activePtr)
+                }
+                hudActiveIncremented = false
+            }
+            Darwin.munmap(ptr, hudShmSize)
+            hudShmPtr = nil
+            hudShmSize = 0
+        }
+    }
+
+    private func attachVmHudShmIfNeeded() -> UnsafeMutableRawPointer? {
+        if let existing = hudShmPtr {
+            return existing
+        }
+        var st = Darwin.stat()
+        guard Darwin.lstat(vkdSock, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK else {
+            return nil
+        }
+
+        let sock = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard sock >= 0 else { return nil }
+        defer { Darwin.close(sock) }
+
+        var tv = timeval(tv_sec: 0, tv_usec: 400_000)
+        _ = withUnsafePointer(to: &tv) {
+            Darwin.setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
+        }
+        _ = withUnsafePointer(to: &tv) {
+            Darwin.setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(vkdSock.utf8)
+        guard pathBytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+        withUnsafeMutablePointer(to: &addr.sun_path) { sunPathPtr in
+            let raw = UnsafeMutableRawPointer(sunPathPtr).assumingMemoryBound(to: UInt8.self)
+            for (i, b) in pathBytes.enumerated() { raw[i] = b }
+            raw[pathBytes.count] = 0
+        }
+
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+
+        // NVK_VKD_OP_SETUP_DIRECT_BRIDGE (magic=0x4E565644, op=24, len=0, status=0)
+        let reqHdr: [UInt32] = [0x4E565644, 24, 0, 0]
+        let sent = reqHdr.withUnsafeBytes { buf in
+            Darwin.send(sock, buf.baseAddress!, buf.count, 0)
+        }
+        guard sent == 16 else { return nil }
+
+        var respHdr = [UInt8](repeating: 0, count: 16)
+        var cmsgBuf = [UInt8](repeating: 0, count: 32)
+        var receivedFD: Int32 = -1
+
+        let gotHdr: Int = respHdr.withUnsafeMutableBytes { hdrRaw in
+            cmsgBuf.withUnsafeMutableBytes { ctrlRaw in
+                var iov = iovec(iov_base: hdrRaw.baseAddress, iov_len: 16)
+                return withUnsafeMutablePointer(to: &iov) { iovPtr in
+                    var msg = msghdr()
+                    msg.msg_iov = iovPtr
+                    msg.msg_iovlen = 1
+                    msg.msg_control = ctrlRaw.baseAddress
+                    msg.msg_controllen = socklen_t(ctrlRaw.count)
+                    let n = Darwin.recvmsg(sock, &msg, 0)
+                    if n == 16 && msg.msg_controllen >= socklen_t(MemoryLayout<cmsghdr>.size + 4) {
+                        let cm = ctrlRaw.baseAddress!.assumingMemoryBound(to: cmsghdr.self).pointee
+                        if cm.cmsg_level == SOL_SOCKET && cm.cmsg_type == SCM_RIGHTS && Int(cm.cmsg_len) >= MemoryLayout<cmsghdr>.size + 4 {
+                            receivedFD = ctrlRaw.load(fromByteOffset: MemoryLayout<cmsghdr>.size, as: Int32.self)
+                        }
+                    }
+                    return n
+                }
+            }
+        }
+
+        guard gotHdr == 16, receivedFD >= 0 else {
+            if receivedFD >= 0 { Darwin.close(receivedFD) }
+            return nil
+        }
+        defer { Darwin.close(receivedFD) }
+
+        let rMagic = respHdr.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
+        let rLen = respHdr.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt32.self) }
+        let rStatus = respHdr.withUnsafeBytes { $0.load(fromByteOffset: 12, as: Int32.self) }
+        guard rMagic == 0x4E565644, rStatus == 0 else { return nil }
+        if rLen > 0 && rLen <= 256 {
+            var drain = [UInt8](repeating: 0, count: Int(rLen))
+            _ = Darwin.recv(sock, &drain, drain.count, MSG_WAITALL)
+        }
+
+        let mapLen = 0x2000
+        let mapped = Darwin.mmap(nil, mapLen, PROT_READ | PROT_WRITE, MAP_SHARED, receivedFD, 0)
+        guard mapped != MAP_FAILED, let ptr = mapped else { return nil }
+
+        hudShmPtr = ptr
+        hudShmSize = mapLen
+        let activePtr = ptr.advanced(by: 0x1008).assumingMemoryBound(to: Int32.self)
+        let prev = NVGPUMonitorApp.c_atomic_add32(1, activePtr) - 1
+        hudActiveIncremented = true
+
+        // If hud_active transitioned 0 -> 1, nvidia-vkd samples NVML within 500 ms; schedule an early refresh
+        if prev <= 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+                guard let self = self, self.isMenuCurrentlyOpen else { return }
+                self.sampleOpenMenuTelemetry()
+            }
+        }
+        return ptr
+    }
+
+    private func readVmTelemetryString() -> String? {
+        guard let ptr = attachVmHudShmIfNeeded() else { return nil }
+        let base = ptr.advanced(by: 0x1000)
+        let magic = base.load(fromByteOffset: 0, as: UInt32.self)
+        guard magic == 0x4E564844 else { return nil }
+
+        var util: UInt32 = 0
+        var tempC: UInt32 = 0
+        var powerMw: UInt32 = 0
+        var gpcMhz: UInt32 = 0
+        var vramUsed: UInt32 = 0
+        var vramTotal: UInt32 = 0
+
+        for _ in 0..<4 {
+            let s1 = base.load(fromByteOffset: 4, as: UInt32.self)
+            if (s1 & 1) != 0 { continue }
+            util = base.load(fromByteOffset: 12, as: UInt32.self)
+            tempC = base.load(fromByteOffset: 20, as: UInt32.self)
+            powerMw = base.load(fromByteOffset: 24, as: UInt32.self)
+            gpcMhz = base.load(fromByteOffset: 28, as: UInt32.self)
+            vramUsed = base.load(fromByteOffset: 36, as: UInt32.self)
+            vramTotal = base.load(fromByteOffset: 40, as: UInt32.self)
+            let s2 = base.load(fromByteOffset: 4, as: UInt32.self)
+            if s1 == s2 { break }
+        }
+
+        var parts: [String] = []
+        if tempC > 0 || powerMw > 0 || gpcMhz > 0 {
+            parts.append("\(util)%")
+            if tempC > 0 && tempC < 130 {
+                parts.append("\(tempC) °C")
+            }
+            if powerMw > 0 {
+                parts.append(String(format: "%.0f W", Double(powerMw) / 1000.0))
+            }
+            if gpcMhz > 0 {
+                parts.append("\(gpcMhz) MHz")
+            }
+        }
+        if vramTotal > 0 {
+            parts.append("\(vramUsed) / \(vramTotal) MB VRAM")
+        }
+        return parts.isEmpty ? nil : "Telemetry: " + parts.joined(separator: " · ")
+    }
+
+    private func readBrokerTelemetryString() -> String? {
+        var st = Darwin.stat()
+        guard Darwin.lstat(brokerSock, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK else {
+            return nil
+        }
+        let sock = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard sock >= 0 else { return nil }
+        defer { Darwin.close(sock) }
+
+        var tv = timeval(tv_sec: 0, tv_usec: 350_000)
+        _ = withUnsafePointer(to: &tv) {
+            Darwin.setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
+        }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(brokerSock.utf8)
+        guard pathBytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+        withUnsafeMutablePointer(to: &addr.sun_path) { sunPathPtr in
+            let raw = UnsafeMutableRawPointer(sunPathPtr).assumingMemoryBound(to: UInt8.self)
+            for (i, b) in pathBytes.enumerated() { raw[i] = b }
+            raw[pathBytes.count] = 0
+        }
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+
+        // Probe-only NVGPU_BOP_HELLO (magic=0x4E56424B, op=1, len=16) + NVGPU_BOP_GET_VRAM_USED (op=2, len=0)
+        let helloPkt: [UInt32] = [0x4E56424B, 1, 16, 0, 3, 0, 1, 0]
+        let sentH = helloPkt.withUnsafeBytes { Darwin.send(sock, $0.baseAddress!, $0.count, 0) }
+        guard sentH == 32 else { return nil }
+
+        var rh = [UInt8](repeating: 0, count: 16)
+        guard Darwin.recv(sock, &rh, 16, MSG_WAITALL) == 16 else { return nil }
+        let rMagic = rh.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
+        let rLen = Int(rh.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt32.self) })
+        let rSt = rh.withUnsafeBytes { $0.load(fromByteOffset: 12, as: Int32.self) }
+        guard rMagic == 0x4E56424B, rSt == 0, rLen >= 40, rLen <= 1024 else { return nil }
+        var hPay = [UInt8](repeating: 0, count: rLen)
+        guard Darwin.recv(sock, &hPay, rLen, MSG_WAITALL) == rLen else { return nil }
+        let gartUsedMB = hPay.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt64.self) } >> 20
+        // NVGPUVkDeviceInfo starts at offset 24; vram_size is first uint64 inside NVGPUVkDeviceInfo? Let's also query OP_GET_VRAM_USED
+        let vramReq: [UInt32] = [0x4E56424B, 2, 0, 0]
+        var vramUsedMB: UInt64 = 0
+        if vramReq.withUnsafeBytes({ Darwin.send(sock, $0.baseAddress!, $0.count, 0) }) == 16 {
+            var vh = [UInt8](repeating: 0, count: 16)
+            if Darwin.recv(sock, &vh, 16, MSG_WAITALL) == 16 {
+                let vLen = Int(vh.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt32.self) })
+                let vSt = vh.withUnsafeBytes { $0.load(fromByteOffset: 12, as: Int32.self) }
+                if vSt == 0 && vLen == 8 {
+                    var vPay = [UInt8](repeating: 0, count: 8)
+                    if Darwin.recv(sock, &vPay, 8, MSG_WAITALL) == 8 {
+                        vramUsedMB = vPay.withUnsafeBytes { $0.load(as: UInt64.self) } >> 20
+                    }
+                }
+            }
+        }
+        return "Telemetry: \(vramUsedMB) MB VRAM used · \(gartUsedMB) MB GART"
+    }
+
+    private func sampleOpenMenuTelemetry() {
+        guard isMenuCurrentlyOpen else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let text = self.readVmTelemetryString() ?? self.readBrokerTelemetryString()
+            DispatchQueue.main.async {
+                guard self.isMenuCurrentlyOpen else { return }
+                if let t = text {
+                    self.telemetryDetailItem.title = t
+                    self.telemetryDetailItem.isHidden = false
+                } else {
+                    self.detachVmHudShm()
+                    self.telemetryDetailItem.isHidden = true
+                }
+            }
+        }
     }
 
     private func installedKextVersion() -> String {
@@ -825,6 +1817,14 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func drawStatusIcon(for state: StatusIconState) -> NSImage {
+        if state == .warning {
+            if let sym = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "NVGPU Warning") {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 14.0, weight: .semibold)
+                let configured = sym.withSymbolConfiguration(cfg) ?? sym
+                configured.isTemplate = true
+                return configured
+            }
+        }
         let size = NSSize(width: 20, height: 18)
         let img = NSImage(size: size, flipped: false) { _ in
             NSColor.black.setStroke()
@@ -924,7 +1924,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     arrow.lineJoinStyle = .round
                     arrow.stroke()
 
-                case .active:
+                case .active, .warning:
                     break
                 }
             }
@@ -959,13 +1959,52 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self else { return }
             let vPids = self.vmPids()
             let bPids = self.brokerPids()
+            let dPids = self.desktopPids()
+            let aPids = self.audiodPids()
             let isComputeMode = !vPids.isEmpty && FileManager.default.fileExists(atPath: self.computeSock)
-            let attached = self.kextAttached()
+            let kextState = self.inspectKextStateNative()
+            let attached = kextState.attached
+            let clientApps = (!vPids.isEmpty || !bPids.isEmpty || !kextState.directClientNames.isEmpty)
+                ? self.discoverSessionClientPrograms(
+                    directClients: kextState.directClientNames,
+                    vPids: vPids,
+                    bPids: bPids,
+                    isComputeMode: isComputeMode
+                )
+                : []
             let fwOk = self.firmwareReady()
             let vmOk = self.vmReady()
             let setupSummary = self.isInstallingRuntime ? self.latestSetupProgressSummary() : ""
 
             DispatchQueue.main.async {
+                if kextState.needsRebootForUpdate, let msg = kextState.detailMessage {
+                    self.kextProblem = ProblemReport(
+                        title: "Restart Required to Finish NVGPUDirect.kext Update",
+                        summary: "Restart Mac to finish NVGPUDirect.kext update",
+                        detail: msg,
+                        logPath: nil,
+                        isPersistentKextNotice: true
+                    )
+                } else if kextState.needsLoadOrReboot, let msg = kextState.detailMessage {
+                    self.kextProblem = ProblemReport(
+                        title: "NVGPUDirect.kext Needs Reboot or Approval",
+                        summary: "Restart Mac to load NVGPUDirect.kext",
+                        detail: msg,
+                        logPath: nil,
+                        isPersistentKextNotice: true
+                    )
+                } else {
+                    self.kextProblem = nil
+                }
+                self.syncProblemMenuState()
+
+                if !clientApps.isEmpty {
+                    self.inUseDetailItem.title = "In use by " + clientApps.joined(separator: ", ")
+                    self.inUseDetailItem.isHidden = false
+                } else {
+                    self.inUseDetailItem.isHidden = true
+                }
+
                 let ver = self.currentAppVersion
                 if fwOk && vmOk {
                     self.fwDetailItem.title = "Runtime: Ready (v\(ver) · NVIDIA 620.85.02)"
@@ -984,9 +2023,18 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.computeStartStopItem.title = isComputeMode ? "Stop Compute VM (SIGTERM)" : "Start Compute VM"
                 self.computeStartStopItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
                 self.computeInitItem.isEnabled = !busyMaint && vPids.isEmpty && bPids.isEmpty
+                self.computeProfileMenuItem.isEnabled = !busyMaint && vPids.isEmpty && bPids.isEmpty
+                self.computeLlamaServerItem.isEnabled = !busyMaint && vPids.isEmpty
                 self.computeShellItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
                 self.computeJupyterItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
                 self.computeComfyItem.isEnabled = !busyMaint && (isComputeMode || (vPids.isEmpty && bPids.isEmpty))
+                self.extendDesktopItem.title = dPids.isEmpty ? "Extend Desktop to eGPU Monitor" : "Stop External Monitor Desktop (SIGTERM)"
+                self.extendDesktopItem.state = dPids.isEmpty ? .off : .on
+                self.extendDesktopItem.isEnabled = !busyMaint && (!dPids.isEmpty || vPids.isEmpty)
+                self.probeMonitorsItem.isEnabled = !busyMaint && vPids.isEmpty
+                self.toggleSoundItem.state = aPids.isEmpty ? .off : .on
+                self.toggleSoundItem.title = aPids.isEmpty ? "Enable HDMI / DisplayPort Audio" : "HDMI / DisplayPort Audio Active"
+                self.toggleSoundItem.isEnabled = !busyMaint
 
                 if self.isCheckingOrInstallingUpdate {
                     self.setStatusIcon(
@@ -1027,7 +2075,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         tooltip: "\(summary) — do NOT hot-unplug USB4 cable"
                     )
                     self.statusHeaderItem.title = "eGPU ACTIVE: \(summary)"
-                    self.hwDetailItem.title = attached ? "Hardware: Blackwell eGPU Attached" : "Hardware: Active Session"
+                    self.hwDetailItem.title = attached ? "Hardware: \(kextState.gpuModelName) Attached" : "Hardware: Active Session"
                     self.stopEgpuItem.isEnabled = true
                 } else if self.isStartingSession {
                     self.setStatusIcon(
@@ -1035,22 +2083,32 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         tooltip: "Booting ARM64 Linux VM and initializing RTX 50-series GPU"
                     )
                     self.statusHeaderItem.title = "Starting eGPU Session…"
-                    self.hwDetailItem.title = attached ? "Hardware: Blackwell eGPU Attached" : "Hardware: Starting"
+                    self.hwDetailItem.title = attached ? "Hardware: \(kextState.gpuModelName) Attached" : "Hardware: Starting"
                     self.stopEgpuItem.isEnabled = true
                 } else {
+                    self.telemetryDetailItem.isHidden = true
+                    let currentProb = self.activeProblem()
                     if attached {
                         let ready = fwOk && vmOk
-                        self.setStatusIcon(
-                            state: ready ? .ready : .setupNeeded,
-                            tooltip: ready ? "eGPU idle — safe to sleep or unplug" : "eGPU attached — click Install / Update NVIDIA Runtime"
-                        )
+                        let targetState: StatusIconState = (currentProb != nil) ? .warning : (ready ? .ready : .setupNeeded)
+                        let tip = currentProb?.summary
+                            ?? (ready ? "\(kextState.gpuModelName) idle — safe to sleep or unplug" : "eGPU attached — click Install / Update NVIDIA Runtime")
+                        self.setStatusIcon(state: targetState, tooltip: tip)
                         self.statusHeaderItem.title = ready ? "eGPU Idle — Safe to Unplug" : "eGPU Attached — Runtime Setup Needed"
-                        self.hwDetailItem.title = "Hardware: Blackwell eGPU Attached"
+                        self.hwDetailItem.title = "Hardware: \(kextState.gpuModelName) Attached"
+                        self.stopEgpuItem.isEnabled = false
+                    } else if kextState.pciPresent {
+                        self.setStatusIcon(
+                            state: .warning,
+                            tooltip: currentProb?.summary ?? "\(kextState.gpuModelName) on PCIe — restart Mac to load NVGPUDirect.kext"
+                        )
+                        self.statusHeaderItem.title = "eGPU Detected on USB4 — Driver Not Active"
+                        self.hwDetailItem.title = "Hardware: \(kextState.gpuModelName) (Unclaimed)"
                         self.stopEgpuItem.isEnabled = false
                     } else {
                         self.setStatusIcon(
-                            state: .disconnected,
-                            tooltip: "No NVGPUDriver device attached (plug in eGPU or reboot after kext install)"
+                            state: (currentProb != nil) ? .warning : .disconnected,
+                            tooltip: currentProb?.summary ?? "No NVGPUDriver device attached (plug in eGPU or reboot after kext install)"
                         )
                         self.statusHeaderItem.title = "No eGPU Detected — Safe"
                         self.hwDetailItem.title = "Hardware: Not Attached"
@@ -1104,6 +2162,9 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func gracefulStopEgpu(timeoutSeconds: Double) {
         userInitiatedStop = true
+        for pid in desktopPids() {
+            kill(pid, SIGTERM)
+        }
         let supPids = sessionSupervisorPids()
         for pid in supPids {
             kill(pid, SIGTERM)
@@ -1126,8 +2187,19 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             Thread.sleep(forTimeInterval: 0.15)
         }
+        let stillAlive = vmPids() + brokerPids()
         DispatchQueue.main.async {
             self.isStartingSession = false
+            if !stillAlive.isEmpty {
+                let logCandidate = self.newestExistingLogPath()
+                let tail = logCandidate.map { self.tailFile($0, maxLines: 16) } ?? ""
+                self.recordProblem(
+                    title: "eGPU Daemon Did Not Exit Within Timeout",
+                    summary: "eGPU stop timed out (PID \(stillAlive.map(String.init).joined(separator: ", ")))",
+                    detail: "Processes still active after SIGTERM wait: PID \(stillAlive.map(String.init).joined(separator: ", ")).\nNever use kill -9 on nv-vm or nvgpu-brokerd.\n\n\(tail)",
+                    logPath: logCandidate
+                )
+            }
         }
         refreshStatus()
     }
@@ -1154,6 +2226,9 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        clearTransientProblem()
+        markGpuStarting("Launch \(label)")
+        scheduleClearGpuStartingMarker(afterSeconds: 20.0)
         userInitiatedStop = false
         isStartingSession = true
         setStatusIcon(state: .active, tooltip: "Starting \(label) on RTX 50-series eGPU")
@@ -1189,6 +2264,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try? logHandle?.close()
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                self.clearGpuStartingMarker()
                 self.activeSessionProc = nil
                 self.isStartingSession = false
                 let stoppedByUser = self.userInitiatedStop
@@ -1198,11 +2274,18 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let rc = proc.terminationStatus
                 if !stoppedByUser && rc != 0 && rc != 130 && rc != 143 {
                     let snippet = self.tailFile(self.sessionLog, maxLines: 18)
+                    let detailText = snippet.isEmpty ? "See \(self.sessionLog) for details." : snippet
+                    self.recordProblem(
+                        title: "\(label) Exited Unexpectedly (Code \(rc))",
+                        summary: "\(label) failed (exit code \(rc))",
+                        detail: detailText,
+                        logPath: self.sessionLog
+                    )
                     NSApp.activate(ignoringOtherApps: true)
                     let alert = NSAlert()
                     alert.alertStyle = .warning
                     alert.messageText = "\(label) Exited (Code \(rc))"
-                    alert.informativeText = snippet.isEmpty ? "See \(self.sessionLog) for details." : snippet
+                    alert.informativeText = detailText
                     alert.addButton(withTitle: "OK")
                     alert.addButton(withTitle: "Open Log")
                     if alert.runModal() == .alertSecondButtonReturn {
@@ -1216,14 +2299,41 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try p.run()
             activeSessionProc = p
         } catch {
+            clearGpuStartingMarker()
             try? logHandle?.close()
             isStartingSession = false
+            recordProblem(
+                title: "Failed to Launch \(label)",
+                summary: "Could not start \(label)",
+                detail: error.localizedDescription,
+                logPath: sessionLog
+            )
             refreshStatus()
             showAlert(title: "Failed to Launch \(label)", message: error.localizedDescription, style: .critical)
         }
     }
 
     @objc private func stopEgpuSafely() {
+        let vPids = vmPids()
+        let bPids = brokerPids()
+        let isComputeMode = !vPids.isEmpty && FileManager.default.fileExists(atPath: computeSock)
+        let kextState = inspectKextStateNative()
+        let activeApps = discoverSessionClientPrograms(
+            directClients: kextState.directClientNames,
+            vPids: vPids,
+            bPids: bPids,
+            isComputeMode: isComputeMode
+        )
+        if !activeApps.isEmpty {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Programs Are Using the eGPU"
+            alert.informativeText = "\(activeApps.joined(separator: ", ")) will close or lose GPU access, and any unsaved work may be lost."
+            alert.addButton(withTitle: "Stop eGPU Safely")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.gracefulStopEgpu(timeoutSeconds: 25.0)
         }
@@ -1249,16 +2359,48 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleComputeVM() {
         let isComputeRunning = !vmPids().isEmpty && FileManager.default.fileExists(atPath: computeSock)
+        if isComputeRunning {
+            let kextState = inspectKextStateNative()
+            let activeApps = discoverSessionClientPrograms(
+                directClients: kextState.directClientNames,
+                vPids: vmPids(),
+                bPids: brokerPids(),
+                isComputeMode: true
+            )
+            if !activeApps.isEmpty {
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Programs Are Using the Compute VM"
+                alert.informativeText = "\(activeApps.joined(separator: ", ")) will be terminated if you stop the Compute VM now."
+                alert.addButton(withTitle: "Stop Compute VM")
+                alert.addButton(withTitle: "Cancel")
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+            }
+        } else {
+            clearTransientProblem()
+            markGpuStarting("Start Compute VM")
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let sub = isComputeRunning ? "stop" : "start"
             let (rc, out) = self.runShell([self.nvgpuCli, "compute", sub])
             DispatchQueue.main.async {
+                self.clearGpuStartingMarker()
                 self.refreshStatus()
                 if rc != 0 {
+                    let msg = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let logFile = "/tmp/nvvm_compute.log"
+                    let tail = self.tailFile(logFile, maxLines: 16)
+                    self.recordProblem(
+                        title: isComputeRunning ? "Failed to Stop Compute VM" : "Failed to Start Compute VM",
+                        summary: isComputeRunning ? "Compute VM failed to stop cleanly" : "Compute VM failed to start",
+                        detail: [msg, tail].filter { !$0.isEmpty }.joined(separator: "\n\n"),
+                        logPath: logFile
+                    )
                     self.showAlert(
                         title: isComputeRunning ? "Failed to Stop Compute VM" : "Failed to Start Compute VM",
-                        message: out.trimmingCharacters(in: .whitespacesAndNewlines),
+                        message: msg,
                         style: .warning
                     )
                 }
@@ -1266,8 +2408,83 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func shellQuote(_ arg: String) -> String {
+        return "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func openWebUIWhenReady(urlString: String, timeoutSeconds: TimeInterval = 90.0) {
+        guard let healthURL = URL(string: "\(urlString)/health"),
+              let uiURL = URL(string: urlString) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 1.5
+            cfg.timeoutIntervalForResource = 1.5
+            let session = URLSession(configuration: cfg)
+            defer { session.invalidateAndCancel() }
+
+            while Date() < deadline {
+                Thread.sleep(forTimeInterval: 1.0)
+                let sem = DispatchSemaphore(value: 0)
+                var ready = false
+                let task = session.dataTask(with: healthURL) { _, resp, _ in
+                    if let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                        ready = true
+                    }
+                    sem.signal()
+                }
+                task.resume()
+                sem.wait()
+                if ready {
+                    DispatchQueue.main.async {
+                        NSWorkspace.shared.open(uiURL)
+                    }
+                    return
+                }
+            }
+        }
+    }
+
     @objc private func initComputeRuntime() {
         openInTerminal("\(nvgpuCli) compute init")
+    }
+
+    @objc private func installComputeProfile(_ sender: NSMenuItem) {
+        guard let profile = sender.representedObject as? String, !profile.isEmpty else { return }
+        openInTerminal("\(nvgpuCli) compute init --profile \(shellQuote(profile))")
+    }
+
+    @objc private func launchHybridLLMServer() {
+        if !vmPids().isEmpty {
+            showAlert(
+                title: "Linux VM Is Active on eGPU",
+                message: "Stop the active Gaming or Compute VM session before launching bare-metal Hybrid llama-server.",
+                style: .warning
+            )
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "Select GGUF Model (.gguf)"
+        panel.message = "Choose a GGUF model to serve on http://127.0.0.1:8080 with automatic RTX CUDA0 + Apple Metal hybrid tensor split."
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        let downloadsDir = (NSHomeDirectory() as NSString).appendingPathComponent("Downloads")
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: downloadsDir, isDirectory: &isDir), isDir.boolValue {
+            panel.directoryURL = URL(fileURLWithPath: downloadsDir, isDirectory: true)
+        }
+        if let ggufType = UTType(filenameExtension: "gguf") {
+            panel.allowedContentTypes = [ggufType]
+        } else {
+            panel.allowsOtherFileTypes = true
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            let quotedModel = shellQuote(url.path)
+            openInTerminal("\(nvgpuCli) llama serve -m \(quotedModel) --port 8080")
+            openWebUIWhenReady(urlString: "http://127.0.0.1:8080")
+        }
     }
 
     @objc private func openComputeShell() {
@@ -1289,6 +2506,171 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showAlert(
             title: "Copied CUDA 13 Environment",
             message: "Paste `eval \"$(nvgpu cuda-env)\"` into your Terminal to point native macOS apps at universal libcuda.dylib (or use `--bare-metal` for libcudart/libcublas)."
+        )
+    }
+
+    // MARK: - External Monitor, HDMI/DP Audio & VideoToolbox Actions
+
+    @objc private func toggleExternalDesktop() {
+        let running = desktopPids()
+        if !running.isEmpty {
+            for pid in running {
+                kill(pid, SIGTERM)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.refreshStatus()
+            }
+            return
+        }
+        if !vmPids().isEmpty {
+            showAlert(
+                title: "Linux VM Is Active on eGPU",
+                message: "Stop the active Gaming or Compute VM session before extending your macOS desktop onto the eGPU's HDMI/DisplayPort connector.",
+                style: .warning
+            )
+            return
+        }
+        let logPath = "/tmp/nvgpu_desktop.log"
+        FileManager.default.createFile(atPath: logPath, contents: nil, attributes: nil)
+        let lh = FileHandle(forWritingAtPath: logPath)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: nvgpuCli)
+        p.arguments = ["desktop"]
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = NSHomeDirectory()
+        env["PATH"] = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        p.environment = env
+        if let lh = lh {
+            p.standardOutput = lh
+            p.standardError = lh
+        }
+        p.terminationHandler = { [weak self] proc in
+            try? lh?.close()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.refreshStatus()
+                let rc = proc.terminationStatus
+                if rc != 0 && rc != 130 && rc != 143 {
+                    let snippet = self.tailFile(logPath, maxLines: 14)
+                    self.showAlert(
+                        title: "External Monitor Session Ended",
+                        message: snippet.isEmpty ? "nvgpu desktop exited with code \(rc). Check \(logPath)." : snippet,
+                        style: .warning
+                    )
+                }
+            }
+        }
+        do {
+            try p.run()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.refreshStatus()
+            }
+        } catch {
+            try? lh?.close()
+            showAlert(title: "Failed to Start External Desktop", message: error.localizedDescription, style: .critical)
+        }
+    }
+
+    @objc private func probeExternalMonitors() {
+        if !vmPids().isEmpty {
+            showAlert(
+                title: "Linux VM Is Active on eGPU",
+                message: "Stop the active Gaming or Compute VM session first so bare-metal display probe can query physical HDMI/DisplayPort connectors.",
+                style: .warning
+            )
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let (_, out) = self.runShell([self.nvgpuCli, "desktop", "--list"])
+            DispatchQueue.main.async {
+                self.refreshStatus()
+                self.showAlert(
+                    title: "eGPU HDMI / DisplayPort Connectors",
+                    message: out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No output returned." : out.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
+        }
+    }
+
+    @objc private func cleanStaleDisplays() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let (_, out) = self.runShell([self.nvgpuCli, "clean-displays", "--list"])
+            let summary = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = "Virtual Display Registry (ColorSync)"
+                alert.informativeText = summary.isEmpty ? "No stale NVGPU virtual displays found." : summary
+                if summary.contains("stale NVGPU") && !summary.contains("0 stale NVGPU") {
+                    alert.addButton(withTitle: "Forget Stale Entries…")
+                    alert.addButton(withTitle: "Close")
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let (ok, err) = self.runAdminShell("\(self.nvgpuCli) clean-displays --forget")
+                            DispatchQueue.main.async {
+                                if ok {
+                                    self.showAlert(title: "Cleaned Stale Virtual Displays", message: err.isEmpty ? "ColorSync virtual-display entries were cleaned (backup saved to /tmp/nvgpu_colorsync_devices.plist.bak)." : err)
+                                } else if !err.lowercased().contains("cancel") {
+                                    self.showAlert(title: "Clean Failed", message: err, style: .warning)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                }
+            }
+        }
+    }
+
+    @objc private func toggleHdmiDpAudio() {
+        let isRunning = !audiodPids().isEmpty
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            if isRunning {
+                _ = self.runShell([self.nvgpuCli, "sound", "off"])
+                DispatchQueue.main.async {
+                    self.refreshStatus()
+                }
+            } else {
+                let halInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/NVGPUAudio.driver/Contents/MacOS/NVGPUAudio")
+                if !halInstalled {
+                    let (ok, msg) = self.runAdminShell("\(self.nvgpuCli) sound on")
+                    DispatchQueue.main.async {
+                        self.refreshStatus()
+                        if !ok && !msg.lowercased().contains("cancel") {
+                            self.showAlert(title: "Failed to Enable HDMI/DP Audio", message: msg, style: .warning)
+                        } else if ok {
+                            self.showAlert(title: "HDMI / DisplayPort Audio Enabled", message: msg.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                    }
+                } else {
+                    let (rc, out) = self.runShell([self.nvgpuCli, "sound", "on"])
+                    DispatchQueue.main.async {
+                        self.refreshStatus()
+                        if rc != 0 {
+                            self.showAlert(title: "Failed to Start nvgpu-audiod", message: out, style: .warning)
+                        } else {
+                            self.showAlert(title: "HDMI / DisplayPort Audio Status", message: out.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @objc private func copyVideoToolboxCmd() {
+        let sample = "nvgpu video ffmpeg -hwaccel videotoolbox -i input.mp4 -c:v hevc_videotoolbox -b:v 8M output.mp4"
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(sample, forType: .string)
+        showAlert(
+            title: "Copied VideoToolbox NVENC/NVDEC Command",
+            message: "Copied example command to clipboard:\n\n\(sample)\n\nSupports H.264 & HEVC (8-bit NV12 and 10-bit P010 Main10) hardware decode + encode on Blackwell."
         )
     }
 
@@ -1411,6 +2793,8 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        clearTransientProblem()
+        markGpuStarting(automatic ? "Automatic NVIDIA Runtime Setup" : "NVIDIA Runtime Setup")
         isInstallingRuntime = true
         rebuildSteamMenus()
         refreshStatus()
@@ -1434,11 +2818,13 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             DispatchQueue.main.async {
+                self.clearGpuStartingMarker()
                 self.isInstallingRuntime = false
                 self.rebuildSteamMenus()
                 self.refreshStatus()
 
                 if ok {
+                    self.clearTransientProblem()
                     if !automatic {
                         self.showAlert(
                             title: "NVIDIA Runtime & Firmware Ready",
@@ -1452,6 +2838,13 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 } else {
                     let snippet = self.tailFile(self.setupLog, maxLines: 14)
+                    let detailBody = snippet.isEmpty ? errMsg : snippet
+                    self.recordProblem(
+                        title: automatic ? "Automatic NVIDIA Runtime Setup Incomplete" : "Runtime Setup Failed",
+                        summary: "NVIDIA 620.85.02 runtime setup failed",
+                        detail: detailBody,
+                        logPath: self.setupLog
+                    )
                     NSApp.activate(ignoringOtherApps: true)
                     let alert = NSAlert()
                     alert.alertStyle = automatic ? .warning : .critical
@@ -1843,9 +3236,16 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         try? FileManager.default.removeItem(atPath: self.updatedFromMarkerPath)
                         if !errMsg.lowercased().contains("canceled") && !errMsg.lowercased().contains("cancelled") {
                             let snippet = self.tailFile(self.updateLog, maxLines: 14)
+                            let body = snippet.isEmpty ? errMsg : snippet
+                            self.recordProblem(
+                                title: "Update Installation Failed",
+                                summary: "Failed to install NVGPU v\(rel.version) update",
+                                detail: body,
+                                logPath: self.updateLog
+                            )
                             self.showAlert(
                                 title: "Update Installation Failed",
-                                message: snippet.isEmpty ? errMsg : snippet,
+                                message: body,
                                 style: .critical
                             )
                         }
@@ -1862,6 +3262,12 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 DispatchQueue.main.async {
                     self.isCheckingOrInstallingUpdate = false
                     self.rebuildSteamMenus()
+                    self.recordProblem(
+                        title: "Update Download / Verification Failed",
+                        summary: "NVGPU v\(rel.version) update verification failed",
+                        detail: error.localizedDescription,
+                        logPath: nil
+                    )
                     self.refreshStatus()
                     self.showAlert(
                         title: "Update Download / Verification Failed",
@@ -1994,6 +3400,7 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let (ok, errMsg) = self.runAdminShell("\(self.nvgpuCli) uninstall --from-gui")
             DispatchQueue.main.async {
                 if ok {
+                    try? SMAppService.mainApp.unregister()
                     try? FileManager.default.removeItem(atPath: self.launchAgentPath)
                     try? FileManager.default.removeItem(atPath: self.cacheDirPath)
                     self.showAlert(
@@ -2008,33 +3415,77 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func toggleLaunchAtLogin() {
+    // MARK: - Launch at Login via SMAppService.mainApp (with legacy LaunchAgent migration)
+
+    private func migrateAndSyncLoginItemOnLaunch() {
         let fm = FileManager.default
-        if fm.fileExists(atPath: launchAgentPath) {
+        let hadLegacyPlist = fm.fileExists(atPath: launchAgentPath)
+        if hadLegacyPlist {
             try? fm.removeItem(atPath: launchAgentPath)
-            loginItem.state = .off
-        } else {
-            let dir = (launchAgentPath as NSString).deletingLastPathComponent
-            try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            let plist = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0">
-            <dict>
-                <key>Label</key>
-                <string>com.local.nvgpu.monitor</string>
-                <key>ProgramArguments</key>
-                <array>
-                    <string>/Applications/NVGPU Monitor.app/Contents/MacOS/NVGPU Monitor</string>
-                </array>
-                <key>RunAtLoad</key>
-                <true/>
-            </dict>
-            </plist>
-            """
-            try? plist.write(toFile: launchAgentPath, atomically: true, encoding: .utf8)
-            loginItem.state = .on
+            settings["launch_at_login"] = "on"
+            saveSettings()
         }
+        let wantLogin = hadLegacyPlist || (settings["launch_at_login"] == "on")
+        let svc = SMAppService.mainApp
+        if wantLogin && svc.status != .enabled && svc.status != .requiresApproval {
+            try? svc.register()
+        }
+    }
+
+    private func syncLoginItemMenuState() {
+        let status = SMAppService.mainApp.status
+        switch status {
+        case .enabled:
+            loginItem.title = "Launch at Login"
+            loginItem.state = .on
+        case .requiresApproval:
+            loginItem.title = "Launch at Login (Approve in System Settings…)"
+            loginItem.state = .mixed
+        default:
+            loginItem.title = "Launch at Login"
+            loginItem.state = .off
+        }
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        // Always clean up any retired LaunchAgent plist if still present
+        if FileManager.default.fileExists(atPath: launchAgentPath) {
+            try? FileManager.default.removeItem(atPath: launchAgentPath)
+        }
+        let svc = SMAppService.mainApp
+        if svc.status == .enabled {
+            do {
+                try svc.unregister()
+                settings["launch_at_login"] = "off"
+                saveSettings()
+            } catch {
+                showAlert(title: "Could Not Disable Launch at Login", message: error.localizedDescription, style: .warning)
+            }
+            syncLoginItemMenuState()
+            return
+        }
+
+        if svc.status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+            syncLoginItemMenuState()
+            return
+        }
+
+        do {
+            try svc.register()
+            settings["launch_at_login"] = "on"
+            saveSettings()
+            if svc.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        } catch {
+            if svc.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            } else {
+                showAlert(title: "NVGPU Monitor Won't Open at Login", message: error.localizedDescription, style: .warning)
+            }
+        }
+        syncLoginItemMenuState()
     }
 
     @objc private func quitApp() {

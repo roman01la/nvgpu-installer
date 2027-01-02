@@ -50,6 +50,42 @@ REQUIRED_FILES = (
     "ucodes_ga10x.bin",
 )
 
+# Core + optional Pro/Media ARM64 NVIDIA libraries extracted into nvidia_overlay.cpio.zst when present in .run
+VM_CORE_LIB_STEMS = (
+    "libGLX_nvidia",
+    "libEGL_nvidia",
+    "libEGL",
+    "libcuda",
+    "libnvidia-eglcore",
+    "libnvidia-glcore",
+    "libnvidia-glsi",
+    "libnvidia-glvkspirv",
+    "libnvidia-gpucomp",
+    "libnvidia-ml",
+    "libnvidia-ptxjitcompiler",
+    "libnvidia-rmapi-tegra",
+    "libnvidia-rtcore",
+    "libnvidia-tls",
+)
+
+# Optional Pro / Media libraries (OptiX raytracing, NVENC, NVDEC/CUVID, Optical Flow);
+# absent files in stripped .run archives never fail firmware or overlay extraction.
+VM_OPTIONAL_LIB_STEMS = (
+    "libnvoptix",
+    "libnvidia-encode",
+    "libnvcuvid",
+    "libnvidia-opticalflow",
+)
+
+VM_LIBS = VM_CORE_LIB_STEMS + VM_OPTIONAL_LIB_STEMS
+
+# Top-level (non-32-bit) GLVND frontend libraries captured from .run when present
+VM_EXTRA_GLVND_LIBS = (
+    "libOpenGL.so.0",
+    "libGLX.so.0",
+    "libGL.so.1.7.0",
+)
+
 BINDATA_FILES = (
     (
         "src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmFmcGfwProdSigned_GB202.c",
@@ -239,31 +275,59 @@ def install_bindata(fw_dir: Path, nv_ver: str, open_gpu_dir: Path | None, tmp: P
     )
 
 
+def _has_archive_magic(magic: bytes) -> bool:
+    return (
+        magic[:4] == b"\x28\xb5\x2f\xfd"
+        or magic[:6] == b"\xfd\x37\x7a\x58\x5a\x00"
+        or magic[:3] == b"\x1f\x8b\x08"
+    )
+
+
 def find_run_payload_offset(run_path: Path) -> tuple[int, bytes]:
     with run_path.open("rb") as f:
-        head = f.read(65536)
-    hdr = head.decode("latin1", errors="ignore")
-    skip_lines = None
-    for line in hdr.splitlines():
-        if line.startswith("skip="):
-            skip_lines = int(line.split("=", 1)[1].strip().strip('"'))
-            break
-    offset = 0
-    if skip_lines is not None:
-        pos = 0
-        for _ in range(skip_lines):
-            pos = head.index(b"\n", pos) + 1
-        offset = pos
-    else:
-        for magic in (b"\x28\xb5\x2f\xfd", b"\xfd\x37\x7a\x58\x5a\x00", b"\x1f\x8b\x08"):
-            idx = head.find(magic, 1024)
-            if idx > 0:
-                offset = idx
+        skip_lines: int | None = None
+        for _ in range(500):
+            raw_line = f.readline()
+            if not raw_line:
                 break
-    with run_path.open("rb") as f:
-        f.seek(offset)
-        magic = f.read(6)
-    return offset, magic
+            if raw_line.startswith(b"skip="):
+                val = raw_line.split(b"=", 1)[1].strip().strip(b'"\'')
+                try:
+                    skip_lines = int(val)
+                except ValueError:
+                    skip_lines = None
+                break
+
+        if skip_lines is not None and skip_lines >= 1:
+            # Makeself / NVIDIA .run uses `tail -n +$skip`, which skips `skip - 1` lines
+            f.seek(0)
+            for _ in range(skip_lines - 1):
+                if not f.readline():
+                    break
+            offset = f.tell()
+            magic = f.read(6)
+            if _has_archive_magic(magic):
+                return offset, magic
+
+            # Check one additional line (`skip_lines`) in case of 0-indexed skip headers
+            f.seek(offset)
+            f.readline()
+            offset2 = f.tell()
+            magic2 = f.read(6)
+            if _has_archive_magic(magic2):
+                return offset2, magic2
+
+        # Fallback: scan the first 512 KiB for zstd / xz / gzip magic
+        f.seek(0)
+        head = f.read(512 * 1024)
+        for sig in (b"\x28\xb5\x2f\xfd", b"\xfd\x37\x7a\x58\x5a\x00", b"\x1f\x8b\x08"):
+            idx = head.find(sig, 1024)
+            if idx > 0:
+                f.seek(idx)
+                return idx, f.read(6)
+
+        f.seek(0)
+        return 0, f.read(6)
 
 
 def _pad4(n: int) -> int:
@@ -355,25 +419,11 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = Non
     base_initrd = (vm_dir / "initrd_base.cpio.zst") if vm_dir is not None else None
     build_vm_overlay = bool(base_initrd is not None and base_initrd.is_file())
     targets = {"firmware/gsp_ga10x.bin": "gsp_ga10x.bin", "firmware/ucodes_ga10x.bin": "ucodes_ga10x.bin"}
-    vm_lib_names = {
-        f"libGLX_nvidia.so.{nv_ver}",
-        f"libEGL_nvidia.so.{nv_ver}",
-        f"libEGL.so.{nv_ver}",
-        f"libcuda.so.{nv_ver}",
-        f"libnvidia-eglcore.so.{nv_ver}",
-        f"libnvidia-glcore.so.{nv_ver}",
-        f"libnvidia-glsi.so.{nv_ver}",
-        f"libnvidia-glvkspirv.so.{nv_ver}",
-        f"libnvidia-gpucomp.so.{nv_ver}",
-        f"libnvidia-ml.so.{nv_ver}",
-        f"libnvidia-ptxjitcompiler.so.{nv_ver}",
-        f"libnvidia-rmapi-tegra.so.{nv_ver}",
-        f"libnvidia-rtcore.so.{nv_ver}",
-        f"libnvidia-tls.so.{nv_ver}",
-    }
+    vm_lib_names = {f"{stem}.so.{nv_ver}" for stem in VM_LIBS}
     extracted: set[str] = set()
     vm_extracted: dict[str, bytes] = {}
     vm_json_extracted: dict[str, bytes] = {}
+    vm_data_extracted: dict[str, bytes] = {}
 
     def _pull_tar_stream(stream_obj) -> None:
         with tarfile.open(fileobj=stream_obj, mode="r|*") as tf:
@@ -381,7 +431,12 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = Non
                 if not member.isfile():
                     continue
                 norm = member.name.lstrip("./")
-                base = Path(norm).name
+                parts = Path(norm).parts
+                base = parts[-1] if parts else ""
+                is_32bit_or_aux = any(
+                    p in ("32", "lib32", "libglvnd_install_checker") for p in parts[:-1]
+                )
+                is_top_level = (len(parts) == 1) or (len(parts) == 2 and parts[0] == "lib")
                 if norm in targets:
                     out_name = targets[norm]
                     src = tf.extractfile(member)
@@ -394,15 +449,39 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = Non
                     extracted.add(out_name)
                     if not build_vm_overlay and len(extracted) == len(targets):
                         break
-                elif build_vm_overlay and base in vm_lib_names and base not in vm_extracted:
+                elif build_vm_overlay and not is_32bit_or_aux and base in vm_lib_names and base not in vm_extracted:
                     # Skip 32-bit/compat dirs if any; NVIDIA ARM64 .run stores libs at top level or lib/
                     src = tf.extractfile(member)
                     if src is not None:
                         vm_extracted[base] = src.read()
-                elif build_vm_overlay and base in ("10_nvidia.json", "nvidia_icd.json") and base not in vm_json_extracted:
+                elif (
+                    build_vm_overlay
+                    and is_top_level
+                    and not is_32bit_or_aux
+                    and base in VM_EXTRA_GLVND_LIBS
+                    and base not in vm_extracted
+                ):
+                    src = tf.extractfile(member)
+                    if src is not None:
+                        vm_extracted[base] = src.read()
+                elif (
+                    build_vm_overlay
+                    and not is_32bit_or_aux
+                    and base in ("10_nvidia.json", "nvidia_icd.json")
+                    and base not in vm_json_extracted
+                ):
                     src = tf.extractfile(member)
                     if src is not None:
                         vm_json_extracted[base] = src.read()
+                elif (
+                    build_vm_overlay
+                    and not is_32bit_or_aux
+                    and base == "nvoptix.bin"
+                    and "nvoptix.bin" not in vm_data_extracted
+                ):
+                    src = tf.extractfile(member)
+                    if src is not None:
+                        vm_data_extracted["nvoptix.bin"] = src.read()
 
     print(f"[nvgpu-fw] Extracting GSP blobs{' + VM overlay' if build_vm_overlay else ''} from {run_path.name} (offset={offset}, magic={magic.hex()})...", flush=True)
     if magic[:4] == b"\x28\xb5\x2f\xfd":
@@ -468,8 +547,25 @@ def extract_gsp_from_run(run_path: Path, fw_dir: Path, vm_dir: Path | None = Non
             if f"libnvidia-ml.so.{nv_ver}" in vm_extracted:
                 cw.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1", f"libnvidia-ml.so.{nv_ver}")
                 cw.add_symlink("usr/lib/aarch64-linux-gnu/libnvidia-ml.so", "libnvidia-ml.so.1")
+            for opt_stem in VM_OPTIONAL_LIB_STEMS:
+                opt_ver_name = f"{opt_stem}.so.{nv_ver}"
+                if opt_ver_name in vm_extracted:
+                    cw.add_symlink(f"usr/lib/aarch64-linux-gnu/{opt_stem}.so.1", opt_ver_name)
+                    cw.add_symlink(f"usr/lib/aarch64-linux-gnu/{opt_stem}.so", f"{opt_stem}.so.1")
+            if "libOpenGL.so.0" in vm_extracted:
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libOpenGL.so", "libOpenGL.so.0")
+            if "libGLX.so.0" in vm_extracted:
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libGLX.so", "libGLX.so.0")
+            if "libGL.so.1.7.0" in vm_extracted:
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libGL.so.1", "libGL.so.1.7.0")
+                cw.add_symlink("usr/lib/aarch64-linux-gnu/libGL.so", "libGL.so.1")
             if "10_nvidia.json" in vm_json_extracted:
                 cw.add_file("usr/share/glvnd/egl_vendor.d/10_nvidia.json", vm_json_extracted["10_nvidia.json"], 0o644)
+            if "nvidia_icd.json" in vm_json_extracted:
+                cw.add_file("etc/vulkan/icd.d/nvidia_icd.json", vm_json_extracted["nvidia_icd.json"], 0o644)
+                cw.add_file("usr/share/vulkan/icd.d/nvidia_icd.json", vm_json_extracted["nvidia_icd.json"], 0o644)
+            if "nvoptix.bin" in vm_data_extracted:
+                cw.add_file("usr/share/nvidia/nvoptix.bin", vm_data_extracted["nvoptix.bin"], 0o644)
             for fw_name in ("gsp_ga10x.bin", "ucodes_ga10x.bin"):
                 cw.add_file(f"lib/firmware/nvidia/{nv_ver}/{fw_name}", (fw_dir / fw_name).read_bytes(), 0o644)
             cw.finish()

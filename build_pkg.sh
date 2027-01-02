@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build a self-contained, zero-Homebrew macOS .pkg installer for NVGPU (RTX 50-Series Blackwell eGPU).
-# Reads compiled artifacts strictly read-only from nvgpu-apple-kext, nvidia-linux-icd, mesa-nvk-macos, and win-stack.
+# Reads compiled artifacts strictly read-only from nvgpu-apple-kext, nvidia-linux-icd, and win-stack.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -8,7 +8,6 @@ SCRATCH_DIR="$(cd "$ROOT/.." && pwd)"
 
 NVGPU_REPO="${NVGPU_REPO:-$SCRATCH_DIR/nvgpu-apple-kext}"
 NVLINUX_REPO="${NVLINUX_REPO:-$SCRATCH_DIR/nvidia-linux-icd}"
-MESA_REPO="${MESA_REPO:-$SCRATCH_DIR/mesa-nvk-macos}"
 WINSTACK_REPO="${WINSTACK_REPO:-$SCRATCH_DIR/win-stack}"
 
 VERSION="${NVGPU_PKG_VERSION:-1.3.0}"
@@ -41,17 +40,22 @@ LIBNVGPUDIRECT="$NVGPU_REPO/build/libnvgpudirect.dylib"
 NVGPU_CTL="$NVGPU_REPO/build/nvgpu-ctl"
 LIBNVGPU_COMPUTE="$NVGPU_REPO/compute/build/libnvgpu_compute.dylib"
 BROKERD="$NVGPU_REPO/compute/build/nvgpu-brokerd"
+NVGPU_DESKTOP="$NVGPU_REPO/compute/build/nvgpu-desktop"
+NVGPU_OLD_DISPLAYS="$NVGPU_REPO/compute/build/nvgpu-old-displays"
+NVGPU_AUDIOD="$NVGPU_REPO/compute/build/nvgpu-audiod"
+NVGPU_AUDIO_HAL="$NVGPU_REPO/compute/build/NVGPUAudio.driver"
 LIBCUDART="$NVGPU_REPO/compute/build/cuda/libcudart.dylib"
 LIBCUBLAS="$NVGPU_REPO/compute/build/cuda/libcublas.dylib"
 LIBCUBLASLT="$NVGPU_REPO/compute/build/cuda/libcublasLt.dylib"
-LIBVULKAN_NVK="$MESA_REPO/build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib"
-SHADERD="$MESA_REPO/build-macos/src/nouveau/vulkan/nvk-shaderd"
 
 NV_VM_BIN="$NVLINUX_REPO/build/nv-vm"
 NVGPU_EXEC_BIN="$NVLINUX_REPO/build/nvgpu-exec"
 NVGPU_GUESTD_BIN="$NVLINUX_REPO/build/nvgpu-guestd"
 NVIDIA_VKD_BIN="$NVLINUX_REPO/build/nvidia-vkd"
 LIBCUDA_UNIVERSAL="$NVLINUX_REPO/build/libcuda.dylib"
+LIBVIDEOTOOLBOX_UNIVERSAL="$NVLINUX_REPO/build/libnvgpu_videotoolbox.dylib"
+LIBNVENC_UNIVERSAL="$NVLINUX_REPO/build/libnvidia-encode.dylib"
+LIBNVCUVID_UNIVERSAL="$NVLINUX_REPO/build/libnvcuvid.dylib"
 COMPUTE_BOOTSTRAP="$NVLINUX_REPO/vm/compute_bootstrap.py"
 NV_VM_DTB="$NVLINUX_REPO/build/nv_vm_vkd.dtb"
 NV_VM_KERNEL="$NVLINUX_REPO/linux-guest/kernel/Image"
@@ -65,13 +69,13 @@ CX26_SRC="$WINSTACK_REPO/wine-cx26-opt"
 
 ZSTD_ARM64="${ZSTD_ARM64:-/opt/homebrew/opt/zstd/lib/libzstd.1.dylib}"
 ZSTD_X64="${ZSTD_X64:-/usr/local/opt/zstd/lib/libzstd.1.dylib}"
-SPIRV_ARM64="${SPIRV_ARM64:-/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dylib}"
 
 for req in \
     "$LIBNVGPUDIRECT" "$NVGPU_CTL" "$LIBNVGPU_COMPUTE" "$BROKERD" \
+    "$NVGPU_DESKTOP" "$NVGPU_OLD_DISPLAYS" "$NVGPU_AUDIOD" "$NVGPU_AUDIO_HAL/Contents/MacOS/NVGPUAudio" \
     "$LIBCUDART" "$LIBCUBLAS" "$LIBCUBLASLT" \
-    "$LIBVULKAN_NVK" "$SHADERD" \
-    "$NV_VM_BIN" "$NVGPU_EXEC_BIN" "$NVGPU_GUESTD_BIN" "$NVIDIA_VKD_BIN" "$LIBCUDA_UNIVERSAL" "$COMPUTE_BOOTSTRAP" \
+    "$NV_VM_BIN" "$NVGPU_EXEC_BIN" "$NVGPU_GUESTD_BIN" "$NVIDIA_VKD_BIN" "$LIBCUDA_UNIVERSAL" \
+    "$LIBVIDEOTOOLBOX_UNIVERSAL" "$LIBNVENC_UNIVERSAL" "$LIBNVCUVID_UNIVERSAL" "$COMPUTE_BOOTSTRAP" \
     "$NV_VM_DTB" "$NV_VM_KERNEL" \
     "$THUNK_DYLIB" "$HAGS_DYLIB" \
     "$CX26_SRC/bin/wineserver" \
@@ -79,7 +83,7 @@ for req in \
     "$CX26_SRC/lib/wine/x86_64-unix/ntdll.so" \
     "$CX26_SRC/lib/wine/x86_64-windows/ntdll.dll" \
     "$CX26_SRC/lib/wine/i386-windows/ntdll.dll" \
-    "$ZSTD_ARM64" "$ZSTD_X64" "$SPIRV_ARM64"; do
+    "$ZSTD_ARM64" "$ZSTD_X64"; do
     if [[ ! -f "$req" ]]; then
         echo "ERROR: Missing required build artifact: $req" >&2
         exit 1
@@ -106,7 +110,6 @@ mkdir -p "$OUT_DIR" \
     "$STAGE/runtime_root/Library/Application Support/NVGPU/firmware" \
     "$STAGE/runtime_root/Library/Application Support/NVGPU/share" \
     "$STAGE/runtime_root/usr/local/bin" \
-    "$STAGE/runtime_root/usr/local/share/vulkan/icd.d" \
     "$STAGE/menubar_root/Applications/NVGPU Monitor.app/Contents/MacOS" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/x86_64-windows" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/i386-windows" \
@@ -122,56 +125,65 @@ mkdir -p "$OUT_DIR" \
     "$STAGE/runtime_scripts" \
     "$STAGE/menubar_scripts"
 
-# 1. Stage NVGPUDirect.kext (copy-only; patch staged Info.plist with RTX 50-series desktop PCI IDs)
-echo "==> Staging NVGPUDirect.kext (RTX 50-series Blackwell PCI match table)"
+# 1. Stage NVGPUDirect.kext (copy-only; patch staged Info.plist with RTX 50-series & RTX PRO Blackwell PCI IDs)
+echo "==> Staging NVGPUDirect.kext (RTX 50-series & RTX PRO Blackwell PCI match table)"
 cp -R "$KEXT_SRC" "$STAGE/kext_root/Library/Extensions/NVGPUDirect.kext"
 STAGED_KEXT="$STAGE/kext_root/Library/Extensions/NVGPUDirect.kext"
 STAGED_PLIST="$STAGED_KEXT/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c \
-    "Set :IOKitPersonalities:NVGPUDirect_RTX5070:IOPCIPrimaryMatch '0x2b8510de 0x2b8710de 0x2c0210de 0x2c0510de 0x2f0410de 0x2d0410de 0x2d0510de'" \
+    "Set :IOKitPersonalities:NVGPUDirect_RTX5070:IOPCIPrimaryMatch '0x2b8510de 0x2b8710de 0x2bb110de 0x2bb410de 0x2bb310de 0x2c0210de 0x2c0510de 0x2c3110de 0x2c3410de 0x2f0410de 0x2d0410de 0x2d0510de 0x2d3010de 0x2d8310de'" \
     "$STAGED_PLIST"
+/usr/libexec/PlistBuddy -c "Print :IOKitPersonalities:NVGPUDirect_HDA:IOClass" "$STAGED_PLIST" >/dev/null
 codesign -f -s - "$STAGED_KEXT"
 
 # 2. Stage Runtime binaries, Universal libraries, Linux VM (nv-vm), CUDA 13 compute stack, CLI, and vendored deps
-echo "==> Staging Universal NVK + GSP-RM + CUDA 13 (libcuda + bare-metal libcudart/cuBLAS) + ARM64 Linux VM (nv-vm) Runtime"
+echo "==> Staging GSP-RM + CUDA 13 (libcuda + bare-metal libcudart/cuBLAS) + VideoToolbox/Display/HDA + ARM64 Linux VM Runtime"
 RT_HOME="$STAGE/runtime_root/Library/Application Support/NVGPU"
 cp "$BROKERD" "$RT_HOME/bin/nvgpu-brokerd"
+cp "$NVGPU_DESKTOP" "$RT_HOME/bin/nvgpu-desktop"
+cp "$NVGPU_OLD_DISPLAYS" "$RT_HOME/bin/nvgpu-old-displays"
+cp "$NVGPU_AUDIOD" "$RT_HOME/bin/nvgpu-audiod"
 cp "$NVGPU_CTL" "$RT_HOME/bin/nvgpu-ctl"
-cp "$SHADERD" "$RT_HOME/bin/nvk-shaderd"
 cp "$NV_VM_BIN" "$RT_HOME/bin/nv-vm"
 cp "$NVGPU_EXEC_BIN" "$RT_HOME/bin/nvgpu-exec"
+cp -R "$NVGPU_AUDIO_HAL" "$RT_HOME/share/NVGPUAudio.driver"
 cp "$LIBNVGPUDIRECT" "$RT_HOME/lib/libnvgpudirect.dylib"
 cp "$LIBNVGPU_COMPUTE" "$RT_HOME/lib/libnvgpu_compute.dylib"
-cp "$LIBVULKAN_NVK" "$RT_HOME/lib/libvulkan_nouveau.dylib"
 cp "$LIBCUDA_UNIVERSAL" "$RT_HOME/lib/libcuda.dylib"
 ln -sfn "libcuda.dylib" "$RT_HOME/lib/libcuda.1.dylib"
+cp "$LIBVIDEOTOOLBOX_UNIVERSAL" "$RT_HOME/lib/libnvgpu_videotoolbox.dylib"
 cp "$LIBCUDART" "$RT_HOME/lib/libcudart.dylib"
 cp "$LIBCUBLAS" "$RT_HOME/lib/libcublas.dylib"
 cp "$LIBCUBLASLT" "$RT_HOME/lib/libcublasLt.dylib"
 
-# Build universal libzstd.1.dylib and vendor libSPIRV-Tools.dylib
+# Optional companion macOS Pro/Media proxy dylibs (OptiX, NVENC, NVDEC/CUVID) if built in nvidia-linux-icd
+for opt_base in libnvoptix libnvidia-encode libnvcuvid; do
+    if [[ -f "$NVLINUX_REPO/build/${opt_base}.dylib" ]]; then
+        echo "    + Staging optional companion ${opt_base}.dylib"
+        cp "$NVLINUX_REPO/build/${opt_base}.dylib" "$RT_HOME/lib/${opt_base}.dylib"
+        ln -sfn "${opt_base}.dylib" "$RT_HOME/lib/${opt_base}.1.dylib"
+    fi
+done
+
+# Build universal libzstd.1.dylib
 lipo -create "$ZSTD_ARM64" "$ZSTD_X64" -output "$RT_HOME/lib/libzstd.1.dylib"
-cp "$SPIRV_ARM64" "$RT_HOME/lib/libSPIRV-Tools.dylib"
 
 # Rewrite install names and rpaths so zero Homebrew/build-tree paths remain
 chmod u+w "$RT_HOME/lib/"*.dylib "$RT_HOME/bin/"*
 
 install_name_tool -id "@rpath/libzstd.1.dylib" "$RT_HOME/lib/libzstd.1.dylib"
-install_name_tool -id "@rpath/libSPIRV-Tools.dylib" "$RT_HOME/lib/libSPIRV-Tools.dylib"
 install_name_tool -id "@rpath/libnvgpudirect.dylib" "$RT_HOME/lib/libnvgpudirect.dylib"
 install_name_tool -id "@rpath/libnvgpu_compute.dylib" "$RT_HOME/lib/libnvgpu_compute.dylib"
-install_name_tool -id "@rpath/libvulkan_nouveau.dylib" "$RT_HOME/lib/libvulkan_nouveau.dylib"
 install_name_tool -id "@rpath/libcuda.dylib" "$RT_HOME/lib/libcuda.dylib"
+install_name_tool -id "@rpath/libnvgpu_videotoolbox.dylib" "$RT_HOME/lib/libnvgpu_videotoolbox.dylib"
 install_name_tool -id "@rpath/libcudart.dylib" "$RT_HOME/lib/libcudart.dylib"
 install_name_tool -id "@rpath/libcublas.dylib" "$RT_HOME/lib/libcublas.dylib"
 install_name_tool -id "@rpath/libcublasLt.dylib" "$RT_HOME/lib/libcublasLt.dylib"
-
-install_name_tool \
-    -change "/opt/homebrew/opt/zstd/lib/libzstd.1.dylib" "@loader_path/libzstd.1.dylib" \
-    -change "/usr/local/opt/zstd/lib/libzstd.1.dylib" "@loader_path/libzstd.1.dylib" \
-    -change "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dylib" "@loader_path/libSPIRV-Tools.dylib" \
-    -change "@rpath/libnvgpu_compute.dylib" "@loader_path/libnvgpu_compute.dylib" \
-    "$RT_HOME/lib/libvulkan_nouveau.dylib"
+for opt_base in libnvoptix libnvidia-encode libnvcuvid; do
+    if [[ -f "$RT_HOME/lib/${opt_base}.dylib" && ! -L "$RT_HOME/lib/${opt_base}.dylib" ]]; then
+        install_name_tool -id "@rpath/${opt_base}.dylib" "$RT_HOME/lib/${opt_base}.dylib"
+    fi
+done
 
 install_name_tool \
     -change "@rpath/libnvgpudirect.dylib" "@loader_path/libnvgpudirect.dylib" \
@@ -193,19 +205,23 @@ install_name_tool \
     "$RT_HOME/lib/libcublasLt.dylib"
 
 install_name_tool \
-    -change "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dylib" "@executable_path/../lib/libSPIRV-Tools.dylib" \
-    "$RT_HOME/bin/nvk-shaderd"
-
-install_name_tool \
     -change "@rpath/libnvgpu_compute.dylib" "@executable_path/../lib/libnvgpu_compute.dylib" \
     -change "@rpath/libnvgpudirect.dylib" "@executable_path/../lib/libnvgpudirect.dylib" \
     "$RT_HOME/bin/nvgpu-brokerd"
 
+install_name_tool \
+    -change "@rpath/libnvgpu_compute.dylib" "@executable_path/../lib/libnvgpu_compute.dylib" \
+    -change "@rpath/libnvgpudirect.dylib" "@executable_path/../lib/libnvgpudirect.dylib" \
+    "$RT_HOME/bin/nvgpu-desktop"
+
 # Re-sign modified Mach-O files; nv-vm MUST preserve com.apple.security.hypervisor!
-for bin in "$RT_HOME/lib/"*.dylib "$RT_HOME/bin/nvgpu-brokerd" "$RT_HOME/bin/nvgpu-ctl" "$RT_HOME/bin/nvk-shaderd" "$RT_HOME/bin/nvgpu-exec"; do
+for bin in "$RT_HOME/lib/"*.dylib "$RT_HOME/bin/nvgpu-brokerd" "$RT_HOME/bin/nvgpu-desktop" \
+           "$RT_HOME/bin/nvgpu-old-displays" "$RT_HOME/bin/nvgpu-audiod" \
+           "$RT_HOME/bin/nvgpu-ctl" "$RT_HOME/bin/nvgpu-exec"; do
     [[ -L "$bin" ]] && continue
     codesign -f -s - "$bin"
 done
+codesign -f -s - "$RT_HOME/share/NVGPUAudio.driver"
 
 cat > "$STAGE/nv-vm.entitlements" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -292,7 +308,7 @@ if (vendor / "libEGL.so.1.1.0").is_file():
     cb.add_symlink("usr/lib/aarch64-linux-gnu/libEGL.so.1", "libEGL.so.1.1.0")
 
 # Open-source / dual-licensed kernel modules (base + compute ext4/virtio_blk)
-for ko in ("nvbridge.ko", "nvidia.ko", "nvidia-uvm.ko"):
+for ko in ("nvbridge.ko", "nvidia.ko", "nvidia-uvm.ko", "nvidia-modeset.ko"):
     p = modules / ko
     if p.is_file():
         cb.add_file(f"lib/modules/{ko}", p.read_bytes(), 0o644)
@@ -317,31 +333,64 @@ raw_cpio.unlink()
 print(f"    wrote initrd_base.cpio.zst ({out_zst.stat().st_size / (1024*1024):.2f} MiB zstd, raw={raw_sz / (1024*1024):.2f} MiB)")
 PY
 
-# Native macOS Vulkan ICD JSON
-cat > "$STAGE/runtime_root/usr/local/share/vulkan/icd.d/nouveau_icd.json" <<'EOF'
-{
-    "file_format_version": "1.0.1",
-    "ICD": {
-        "library_path": "/Library/Application Support/NVGPU/lib/libvulkan_nouveau.dylib",
-        "api_version": "1.4.370",
-        "library_arch": "64"
-    }
-}
-EOF
-cp "$STAGE/runtime_root/usr/local/share/vulkan/icd.d/nouveau_icd.json" "$RT_HOME/share/nouveau_icd.json"
-
-# CLI, firmware+VM fetcher, session supervisor, compute bootstrapper, and double-clickable rollback script
+# CLI, sm_120a Clang+CUDA wrapper, hybrid GGUF split planner, firmware+VM fetcher, session supervisor, compute bootstrapper, and rollback script
 cp "$ROOT/scripts/nvgpu" "$STAGE/runtime_root/usr/local/bin/nvgpu"
+cp "$ROOT/scripts/nvgpu-clang-cuda" "$STAGE/runtime_root/usr/local/bin/nvgpu-clang-cuda"
+cp "$ROOT/scripts/nvgpu-clang-cuda" "$RT_HOME/bin/nvgpu-clang-cuda"
+cp "$ROOT/scripts/nvgpu_llama_plan.py" "$RT_HOME/share/nvgpu_llama_plan.py"
 cp "$ROOT/scripts/nvgpu_firmware.py" "$RT_HOME/share/nvgpu_firmware.py"
 cp "$ROOT/scripts/nvgpu_session.py" "$RT_HOME/share/nvgpu_session.py"
 cp "$COMPUTE_BOOTSTRAP" "$RT_HOME/share/compute_bootstrap.py"
 cp "$ROOT/scripts/Uninstall NVGPU.command" "$RT_HOME/Uninstall NVGPU.command"
 cp "$ROOT/README.md" "$RT_HOME/share/README.md"
 chmod 755 "$STAGE/runtime_root/usr/local/bin/nvgpu" \
+          "$STAGE/runtime_root/usr/local/bin/nvgpu-clang-cuda" \
+          "$RT_HOME/bin/nvgpu-clang-cuda" \
+          "$RT_HOME/share/nvgpu_llama_plan.py" \
           "$RT_HOME/share/nvgpu_firmware.py" \
           "$RT_HOME/share/nvgpu_session.py" \
           "$RT_HOME/share/compute_bootstrap.py" \
           "$RT_HOME/Uninstall NVGPU.command"
+
+# Optional prebuilt hybrid llama.cpp binaries (disabled by default to keep .pkg compact & zero-Homebrew)
+if [[ "${NVGPU_BUNDLE_LLAMA:-0}" == "1" ]]; then
+    LLAMA_SRC_BIN="${NVGPU_LLAMA_BUILD_BIN:-$SCRATCH_DIR/llama.cpp/build-hybrid/bin}"
+    echo "==> Bundling optional prebuilt hybrid llama.cpp binaries from $LLAMA_SRC_BIN (NVGPU_BUNDLE_LLAMA=1)"
+    for lbin in llama-cli llama-server llama-bench; do
+        if [[ -x "$LLAMA_SRC_BIN/$lbin" ]]; then
+            cp "$LLAMA_SRC_BIN/$lbin" "$RT_HOME/bin/$lbin"
+            chmod 755 "$RT_HOME/bin/$lbin"
+            # Relocate any external Homebrew dylibs (e.g. OpenSSL) and build-tree rpaths so binary is self-contained
+            while IFS= read -r ext_dep; do
+                [[ -z "$ext_dep" ]] && continue
+                dep_base="$(basename "$ext_dep")"
+                if [[ ! -f "$RT_HOME/lib/$dep_base" && -f "$ext_dep" ]]; then
+                    cp -L "$ext_dep" "$RT_HOME/lib/$dep_base"
+                    chmod u+w "$RT_HOME/lib/$dep_base"
+                    install_name_tool -id "@rpath/$dep_base" "$RT_HOME/lib/$dep_base"
+                fi
+                install_name_tool -change "$ext_dep" "@executable_path/../lib/$dep_base" "$RT_HOME/bin/$lbin"
+            done < <(otool -L "$RT_HOME/bin/$lbin" | awk 'NR>1 {print $1}' | grep -E '^(/opt/homebrew|/usr/local/opt|/Users/)' || true)
+            while IFS= read -r bad_rpath; do
+                [[ -z "$bad_rpath" ]] && continue
+                install_name_tool -delete_rpath "$bad_rpath" "$RT_HOME/bin/$lbin" 2>/dev/null || true
+            done < <(otool -l "$RT_HOME/bin/$lbin" | awk '/LC_RPATH/{getline; getline; if ($2 ~ /^(\/opt\/homebrew|\/usr\/local\/opt|\/Users\/)/) print $2}' || true)
+            install_name_tool -add_rpath "@executable_path/../lib" "$RT_HOME/bin/$lbin" 2>/dev/null || true
+            codesign -f -s - "$RT_HOME/bin/$lbin"
+        fi
+    done
+    for vend_dylib in "$RT_HOME/lib/"*.dylib; do
+        [[ -L "$vend_dylib" ]] && continue
+        while IFS= read -r ext_dep; do
+            [[ -z "$ext_dep" ]] && continue
+            dep_base="$(basename "$ext_dep")"
+            if [[ -f "$RT_HOME/lib/$dep_base" ]]; then
+                install_name_tool -change "$ext_dep" "@loader_path/$dep_base" "$vend_dylib"
+            fi
+        done < <(otool -L "$vend_dylib" | awk 'NR>1 {print $1}' | grep -E '^(/opt/homebrew|/usr/local/opt|/Users/)' || true)
+        codesign -f -s - "$vend_dylib"
+    done
+fi
 
 if [[ "$INCLUDE_PROPRIETARY" == "1" ]]; then
     echo "==> Including local proprietary GSP firmware & prebuilt initrd_vkd.cpio (--include-local-proprietary)"
@@ -364,7 +413,7 @@ fi
 echo "==> Compiling NVGPU Monitor.app (arm64, macOS 15.0+)"
 APP_BUNDLE="$STAGE/menubar_root/Applications/NVGPU Monitor.app"
 swiftc -O -target arm64-apple-macosx15.0 \
-    -framework Cocoa -framework IOKit \
+    -framework Cocoa -framework IOKit -framework ServiceManagement \
     "$ROOT/menubar/NVGPUMonitor.swift" \
     -o "$APP_BUNDLE/Contents/MacOS/NVGPU Monitor"
 cp "$ROOT/menubar/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
@@ -388,8 +437,8 @@ for dll in d3d8.dll d3d9.dll d3d10core.dll d3d11.dll dxgi.dll; do
     fi
 done
 
-# d3d12-vm-proxy, DXVK-NVAPI, open-source MIT nvngx core loader, and nvcuda shim
-for dll in d3d12.dll d3d12core.dll nvapi64.dll nvofapi64.dll nvcuda.dll nvngx.dll _nvngx.dll; do
+# d3d12-vm-proxy, DXVK-NVAPI, open-source MIT nvngx core loader, and nvcuda/nvoptix shims
+for dll in d3d12.dll d3d12core.dll nvapi64.dll nvofapi64.dll nvcuda.dll nvoptix.dll nvngx.dll _nvngx.dll; do
     if [[ -e "$DLL_SRC/x86_64-windows/$dll" ]]; then
         cp -L "$DLL_SRC/x86_64-windows/$dll" "$WINE_HOME/wine-dlls/x86_64-windows/$dll"
     fi
@@ -436,18 +485,13 @@ for arch in ("x86_64-windows", "i386-windows"):
         count += 1
 print(f"    PASS: Verified 'Wine builtin DLL' signature on {count} builtin PE DLLs and preserved {native_count} native signed PE DLLs")
 PY
-for so in d3d12core.so nvcuda.so; do
+for so in d3d12core.so nvcuda.so nvoptix.so; do
     if [[ -f "$DLL_SRC/x86_64-unix/$so" ]]; then
         cp "$DLL_SRC/x86_64-unix/$so" "$WINE_HOME/wine-dlls/x86_64-unix/$so"
         chmod u+w "$WINE_HOME/wine-dlls/x86_64-unix/$so"
+        codesign -f -s - "$WINE_HOME/wine-dlls/x86_64-unix/$so"
     fi
 done
-if [[ -f "$WINE_HOME/wine-dlls/x86_64-unix/nvcuda.so" ]]; then
-    codesign -f -s - "$WINE_HOME/wine-dlls/x86_64-unix/nvcuda.so"
-fi
-if [[ -f "$WINE_HOME/wine-dlls/x86_64-unix/d3d12core.so" ]]; then
-    codesign -f -s - "$WINE_HOME/wine-dlls/x86_64-unix/d3d12core.so"
-fi
 
 # CrossOver 26 Wine 11.0 performance overlay (native arm64 wineserver + MSync/futex/Proton ntdll/win32u/kernelbase)
 cp "$CX26_SRC/bin/wineserver" "$WINE_HOME/wine-cx26-opt/bin/wineserver"
@@ -499,12 +543,13 @@ echo "==> Auditing staged Mach-O binaries for zero Homebrew/build-tree dependenc
 BAD_LINKS="$(otool -L \
     "$RT_HOME/lib/"*.dylib \
     "$RT_HOME/bin/"* \
+    "$RT_HOME/share/NVGPUAudio.driver/Contents/MacOS/NVGPUAudio" \
     "$APP_BUNDLE/Contents/MacOS/NVGPU Monitor" \
     "$WINE_HOME/wine-dlls/x86_64-unix/"*.so \
     "$WINE_HOME/wine-cx26-opt/bin/wineserver" \
     "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/wine" \
     "$WINE_HOME/wine-cx26-opt/lib/wine/x86_64-unix/"*.so \
-    "$WINE_HOME/lib/"*.dylib 2>/dev/null | grep -E '/opt/homebrew|/usr/local/opt|/Users/' || true)"
+    "$WINE_HOME/lib/"*.dylib 2>/dev/null | grep -v ': is not an object file$' | grep -E '/opt/homebrew|/usr/local/opt|/Users/' || true)"
 if [[ -n "$BAD_LINKS" ]]; then
     echo "ERROR: Found non-portable dynamic library references:" >&2
     echo "$BAD_LINKS" >&2

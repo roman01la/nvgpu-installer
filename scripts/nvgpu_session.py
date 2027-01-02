@@ -3,7 +3,7 @@
 Safe NVGPU session supervisor for:
   - Wine/Steam gaming via nvidia-linux-d3d12 (nv-vm ARM64 Linux micro-VM)
   - Linux CUDA 13 / PyTorch / Triton compute via nv-vm --compute
-  - Native macOS Vulkan & Bare-Metal CUDA 13 / hybrid Metal via nvgpu-brokerd
+  - Bare-Metal CUDA 13 / hybrid Metal via nvgpu-brokerd
 
 Invariants preserved:
   - Only the launcher that booted nv-vm / nvgpu-brokerd may shut it down, and
@@ -31,7 +31,6 @@ import sys
 import time
 
 PING = struct.pack("<IIIi", 0x4E56424B, 25, 0, 0)          # NVGPU_BOP_PING
-SHADERD_PING = struct.pack("<IIIi", 0x4E565344, 1, 0, 0)   # NVK_SD_OP_PING
 VKD_PING = struct.pack("<IIIi", 0x4E565644, 1, 0, 0)       # NVK_VKD_OP_PING
 HALT = b"[gsp] GSP RISC-V halted cleanly (CPUCTL=0x00000410 MAILBOX0=0x80000000)"
 BROKER_EXIT = b"[broker] Exited cleanly."
@@ -94,10 +93,6 @@ def _ping_daemon(path: str, ping_pkt: bytes, expected_magic: int, expected_op: i
 
 def broker_ready(path: str) -> bool:
     return _ping_daemon(path, PING, 0x4E56424B, 25)
-
-
-def shaderd_ready(path: str) -> bool:
-    return _ping_daemon(path, SHADERD_PING, 0x4E565344, 1)
 
 
 def vkd_ready(path: str) -> bool:
@@ -429,7 +424,7 @@ def _run_wine_vm(argv: list[str]) -> int:
                     if _proc_running("nvgpu-brokerd"):
                         raise RuntimeError(
                             "nvgpu-brokerd is currently active on the eGPU. "
-                            "Stop native Vulkan/compute apps cleanly before launching Wine/Steam."
+                            "Stop bare-metal CUDA apps cleanly before launching Wine/Steam."
                         )
                     with flock_path(leases, fcntl.LOCK_EX | fcntl.LOCK_NB):
                         vfd = os.open(vkd_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -479,6 +474,84 @@ def _run_wine_vm(argv: list[str]) -> int:
     return 128 + interrupted if interrupted else status
 
 
+def _run_host_vm(argv: list[str]) -> int:
+    vm_bin = os.environ["NV_VM_BIN"]
+    vm_kernel = os.environ["NV_VM_KERNEL"]
+    vm_dtb = os.environ["NV_VM_DTB"]
+    vm_initrd = os.environ["NV_VM_INITRD"]
+    vkd_sock = os.environ.get("NVK_VKD_SOCK", "/tmp/nvk_vkd.sock")
+    vkd_log = os.environ.get("NV_VM_LOG", "/tmp/nvvm_vkd.log")
+
+    for req in (vm_bin, vm_kernel, vm_dtb, vm_initrd):
+        if not Path(req).is_file():
+            raise RuntimeError(
+                f"Linux VM runtime asset missing: {req}\n"
+                f"Run: sudo nvgpu setup"
+            )
+
+    gate = f"/tmp/nvgpu-launch-{os.getuid()}.lock"
+    leases = gate + ".clients"
+    vkd_proc = None
+    status = 1
+
+    with contextlib.ExitStack() as session:
+        try:
+            with flock_path(gate, fcntl.LOCK_EX):
+                if interrupted:
+                    return 128 + interrupted
+                if not vkd_ready(vkd_sock):
+                    if _proc_running("nvgpu-brokerd"):
+                        raise RuntimeError(
+                            "nvgpu-brokerd is currently active on the eGPU. "
+                            "Stop bare-metal CUDA or nvgpu desktop cleanly before running VM video/CUDA workloads."
+                        )
+                    with flock_path(leases, fcntl.LOCK_EX | fcntl.LOCK_NB):
+                        vfd = os.open(vkd_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                        vkd_cmd = [vm_bin, vm_kernel, vm_dtb, vm_initrd, "--daemon", vkd_sock]
+                        with os.fdopen(vfd, "wb") as stream:
+                            vkd_proc = subprocess.Popen(
+                                vkd_cmd,
+                                env=dict(os.environ),
+                                stdout=stream,
+                                stderr=subprocess.STDOUT,
+                                start_new_session=True,
+                            )
+                        deadline = time.monotonic() + 60
+                        while not vkd_ready(vkd_sock):
+                            if interrupted:
+                                return 128 + interrupted
+                            if vkd_proc.poll() is not None or time.monotonic() >= deadline:
+                                raise RuntimeError(f"nv-vm failed to start; see {vkd_log}")
+                            time.sleep(0.05)
+                session.enter_context(flock_path(leases, fcntl.LOCK_SH))
+
+            print(f"[nvgpu] {'Started' if vkd_proc else 'Reusing'} nv-vm on {vkd_sock}", flush=True)
+            if not interrupted:
+                child_env = None
+                vt_lib = os.environ.get("NVGPU_VT_LIB", "")
+                if vt_lib and Path(vt_lib).is_file():
+                    child_env = dict(os.environ)
+                    prev = child_env.get("DYLD_INSERT_LIBRARIES", "")
+                    child_env["DYLD_INSERT_LIBRARIES"] = f"{vt_lib}:{prev}" if prev else vt_lib
+                status = run_child(argv, wine_mode=False, child_env=child_env)
+        finally:
+            session.close()
+            if vkd_proc is not None:
+                with flock_path(gate, fcntl.LOCK_EX), flock_path(leases, fcntl.LOCK_EX):
+                    if vkd_proc.poll() is None:
+                        vkd_proc.terminate()
+                    rc = vkd_proc.wait(timeout=40)
+                    with open(vkd_log, "rb") as stream:
+                        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+                        tail = stream.read()
+                    if rc or HALT not in tail or VKD_EXIT not in tail.split(HALT)[-1]:
+                        raise RuntimeError(
+                            f"nv-vm shutdown unconfirmed (rc={rc}); check {vkd_log}"
+                        )
+                    print("[nvgpu] GSP RISC-V halted cleanly — safe to sleep or unplug eGPU.", flush=True)
+    return 128 + interrupted if interrupted else status
+
+
 def _run_native_broker(argv: list[str]) -> int:
     fw_dir = Path(os.environ.get("NVGPU_FW_DIR", "/Library/Application Support/NVGPU/firmware"))
     if not (fw_dir / "gsp_ga10x.bin").is_file() or not (fw_dir / "gb202_fmc_image.bin").is_file():
@@ -490,20 +563,10 @@ def _run_native_broker(argv: list[str]) -> int:
     broker_bin = os.environ["NVGPU_BROKER_BIN"]
     broker_sock = os.environ.get("NVGPU_BROKER_SOCK", "/tmp/nvgpu_rtx5070.sock")
     broker_log = os.environ.get("NVGPU_BROKER_LOG", "/tmp/nvgpu_broker.log")
-    shaderd_bin = os.environ.get("NVGPU_SHADERD_BIN", "")
-    shaderd_sock = os.environ.get("NVK_SHADERD_SOCK", "/tmp/nvk_shaderd.sock")
-    shaderd_log = os.environ.get("NVGPU_SHADERD_LOG", "/tmp/nvk_shaderd.log")
-
-    use_shaderd = (
-        bool(shaderd_bin)
-        and os.access(shaderd_bin, os.X_OK)
-        and os.environ.get("NVK_NO_SHADER_OFFLOAD") != "1"
-    )
 
     gate = f"/tmp/nvgpu-launch-{os.getuid()}.lock"
     leases = gate + ".clients"
     broker_proc = None
-    shaderd_proc = None
     status = 1
 
     with contextlib.ExitStack() as session:
@@ -516,7 +579,7 @@ def _run_native_broker(argv: list[str]) -> int:
                     if _proc_running("nv-vm"):
                         raise RuntimeError(
                             "nv-vm is currently active on the eGPU. "
-                            "Run 'nvgpu compute stop' or stop Steam/Wine cleanly before launching bare-metal/native apps."
+                            "Run 'nvgpu compute stop' or stop Steam/Wine cleanly before launching bare-metal CUDA apps."
                         )
                     with flock_path(leases, fcntl.LOCK_EX | fcntl.LOCK_NB):
                         fd = os.open(broker_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -535,23 +598,6 @@ def _run_native_broker(argv: list[str]) -> int:
                                 raise RuntimeError(f"nvgpu-brokerd failed to start; see {broker_log}")
                             time.sleep(0.1)
 
-                if use_shaderd and not shaderd_ready(shaderd_sock):
-                    sfd = os.open(shaderd_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-                    with os.fdopen(sfd, "wb") as stream:
-                        shaderd_proc = subprocess.Popen(
-                            [shaderd_bin, shaderd_sock],
-                            stdout=stream,
-                            stderr=subprocess.STDOUT,
-                            start_new_session=True,
-                        )
-                    sdeadline = time.monotonic() + 5
-                    while not shaderd_ready(shaderd_sock):
-                        if shaderd_proc.poll() is not None or time.monotonic() >= sdeadline:
-                            print(f"[nvgpu] Warning: nvk-shaderd unavailable (see {shaderd_log})", file=sys.stderr)
-                            shaderd_proc = None
-                            break
-                        time.sleep(0.05)
-
                 session.enter_context(flock_path(leases, fcntl.LOCK_SH))
 
             print(f"[nvgpu] {'Started' if broker_proc else 'Reusing'} nvgpu-brokerd on {broker_sock}", flush=True)
@@ -559,27 +605,19 @@ def _run_native_broker(argv: list[str]) -> int:
                 status = run_child(argv, wine_mode=False)
         finally:
             session.close()
-            if broker_proc is not None or shaderd_proc is not None:
+            if broker_proc is not None:
                 with flock_path(gate, fcntl.LOCK_EX), flock_path(leases, fcntl.LOCK_EX):
-                    if shaderd_proc is not None:
-                        if shaderd_proc.poll() is None:
-                            shaderd_proc.terminate()
-                        try:
-                            shaderd_proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            pass
-                    if broker_proc is not None:
-                        if broker_proc.poll() is None:
-                            broker_proc.terminate()
-                        rc = broker_proc.wait()
-                        with open(broker_log, "rb") as stream:
-                            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
-                            tail = stream.read()
-                        if rc or HALT not in tail or BROKER_EXIT not in tail.split(HALT)[-1]:
-                            raise RuntimeError(
-                                f"GSP halt not confirmed on broker exit (rc={rc}); check {broker_log}"
-                            )
-                        print("[nvgpu] GSP RISC-V halted cleanly — safe to sleep or unplug eGPU.", flush=True)
+                    if broker_proc.poll() is None:
+                        broker_proc.terminate()
+                    rc = broker_proc.wait()
+                    with open(broker_log, "rb") as stream:
+                        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+                        tail = stream.read()
+                    if rc or HALT not in tail or BROKER_EXIT not in tail.split(HALT)[-1]:
+                        raise RuntimeError(
+                            f"GSP halt not confirmed on broker exit (rc={rc}); check {broker_log}"
+                        )
+                    print("[nvgpu] GSP RISC-V halted cleanly — safe to sleep or unplug eGPU.", flush=True)
     return 128 + interrupted if interrupted else status
 
 
@@ -682,8 +720,8 @@ def _compute_start(argv: list[str]) -> int:
             return 0
         if _proc_running("nvgpu-brokerd"):
             raise RuntimeError(
-                "nvgpu-brokerd (Bare-Metal CUDA / Vulkan) is active on the eGPU. "
-                "Stop native apps cleanly before starting Compute VM."
+                "nvgpu-brokerd (Bare-Metal CUDA) is active on the eGPU. "
+                "Stop bare-metal CUDA apps cleanly before starting Compute VM."
             )
         if _proc_running("nv-vm"):
             raise RuntimeError(
@@ -872,8 +910,8 @@ def _compute_exec(argv: list[str]) -> int:
                 if not compute_sock_ready(compute_sock, exec_bin):
                     if _proc_running("nvgpu-brokerd"):
                         raise RuntimeError(
-                            "nvgpu-brokerd (Bare-Metal CUDA / Vulkan) is active on the eGPU. "
-                            "Stop native apps cleanly before running Compute VM commands."
+                            "nvgpu-brokerd (Bare-Metal CUDA) is active on the eGPU. "
+                            "Stop bare-metal CUDA apps cleanly before running Compute VM commands."
                         )
                     if _proc_running("nv-vm"):
                         raise RuntimeError(
@@ -935,6 +973,8 @@ def main(argv: list[str]) -> int:
 
     if os.environ.get("NVGPU_SESSION_MODE") == "wine":
         return _run_wine_vm(argv)
+    if os.environ.get("NVGPU_SESSION_MODE") == "vm":
+        return _run_host_vm(argv)
     return _run_native_broker(argv)
 
 

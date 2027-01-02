@@ -12,7 +12,6 @@ NVGPU_LIB="${NVGPU_LIB:-$NVGPU_HOME/lib}"
 NVGPU_SHARE="${NVGPU_SHARE:-$NVGPU_HOME/share}"
 NVGPU_VM_DIR="${NVGPU_VM_DIR:-$NVGPU_HOME/vm}"
 NVGPU_FW_DIR="${NVGPU_FW_DIR:-$NVGPU_HOME/firmware}"
-NVGPU_ICD="${NVGPU_ICD:-/usr/local/share/vulkan/icd.d/nouveau_icd.json}"
 NVGPU_THUNK_ICD="${NVGPU_THUNK_ICD:-$NVGPU_SHARE/nouveau_thunk_icd.x86_64.json}"
 NVGPU_KEXT="/Library/Extensions/NVGPUDirect.kext"
 NVGPU_BROKER_SOCK="${NVGPU_BROKER_SOCK:-/tmp/nvgpu_rtx5070.sock}"
@@ -38,14 +37,19 @@ Gaming & System Commands:
   detect-steam            Show auto-detected Wine Steam wrapper and installed games
   setup [opts]            Download & extract NVIDIA 620.85.02 GSP firmware + Linux VM runtime (sudo)
   status                  Show connected GPU mode (Idle / Gaming / Compute / Bare-Metal) and telemetry
-  run -- <cmd> [args...]  Run a native macOS Vulkan/bare-metal CUDA command on the eGPU (nvgpu-brokerd)
+  run -- <cmd> [args...]  Run a native macOS bare-metal CUDA command on the eGPU (nvgpu-brokerd)
   run --steam [args...]   Launch auto-detected Steam wrapper on the eGPU (nvidia-linux-d3d12 / nv-vm)
   run --steam-app <id>    Launch a Steam AppID on the eGPU
   run --wine <exe> [...]  Run a Windows executable in the detected Wine wrapper on the eGPU
+  blender [args...]       Launch Windows x64 Blender on the eGPU (Vulkan 1.4 viewport + Cycles CUDA/OptiX)
+  video <cmd> [args...]   Run a macOS app (ffmpeg, HandBrakeCLI) with Blackwell NVENC/NVDEC VideoToolbox acceleration
+  desktop [opts]          Extend macOS desktop onto an external HDMI/DP monitor attached to the eGPU (--list, --only, --left)
+  clean-displays [opts]   List or remove (--forget) stale virtual-display entries from macOS ColorSync
+  sound [on|off|status]   Enable, disable, or inspect 48 kHz DisplayPort/HDMI CoreAudio output via NVIDIA PCIe HDA
   uninstall [--from-gui]  Safely unload and remove NVGPUDirect.kext and all NVGPU files
 
 Compute & CUDA 13 Commands (PyTorch / Triton / ComfyUI / vLLM / Bare-Metal):
-  compute init [opts]     Create persistent ext4 compute disk & install uv, zig, Python 3.12, PyTorch CUDA 13, Triton
+  compute init [opts]     Create persistent ext4 compute disk & install Python 3.12, PyTorch CUDA 13, Triton (--profile default|comfyui|vllm|jupyter|all)
   compute start [opts]    Start persistent Compute nv-vm (--ram-mb N --port P --disk PATH --share DIR)
   compute status          Show Compute VM status, RAM/disk usage, and active GPU mode
   compute stop            Cleanly stop Compute nv-vm (SIGTERM + ext4 unmount + GSP halt)
@@ -55,7 +59,10 @@ Compute & CUDA 13 Commands (PyTorch / Triton / ComfyUI / vLLM / Bare-Metal):
   comfyui [args...]       Launch ComfyUI on RTX 50-series GPU (forwards http://127.0.0.1:8188)
   jupyter [args...]       Launch JupyterLab on RTX 50-series GPU (forwards http://127.0.0.1:8888)
   vllm [args...]          Launch vLLM OpenAI server on RTX 50-series GPU (forwards http://127.0.0.1:8000)
-  llama [args...]         Run bare-metal llama.cpp (Pillar 2 CUDA0 + Apple Metal MTL0 hybrid via nvgpu-brokerd)
+  llama [args...]         Run bare-metal llama-cli (auto-planned CUDA0 + Apple Metal MTL0 hybrid via nvgpu-brokerd)
+  llama serve [args...]   Launch hybrid llama-server (default http://127.0.0.1:8080) with auto-planned split
+  llama bench [args...]   Run bare-metal llama-bench on RTX CUDA0 / Apple Metal MTL0
+  llama plan [args...]    Inspect GGUF v2/v3 KV cache & VRAM-aware CUDA0/MTL0 split plan
   cuda-env [--bare-metal] Print shell exports for universal libcuda.dylib (default) or bare-metal libcudart/cuBLAS
 
 Examples:
@@ -65,6 +72,7 @@ Examples:
   nvgpu python -c "import torch; print(torch.cuda.get_device_name(0))"
   eval "$(nvgpu cuda-env)"
   nvgpu run --steam
+  nvgpu blender
 EOF
 }
 
@@ -339,13 +347,6 @@ cmd_doctor() {
         ok=0
     fi
 
-    if [[ -f "$NVGPU_ICD" ]]; then
-        echo "Native ICD:   OK ($NVGPU_ICD)"
-    else
-        echo "Native ICD:   MISSING ($NVGPU_ICD)"
-        ok=0
-    fi
-
     if [[ -f "$NVGPU_THUNK_ICD" ]]; then
         echo "Wine ICD:     OK ($NVGPU_THUNK_ICD)"
     else
@@ -357,6 +358,28 @@ cmd_doctor() {
         echo "CUDA 13 libs: OK (universal libcuda.dylib + bare-metal libcudart/libcublas + nvgpu-exec)"
     else
         echo "CUDA 13 libs: PARTIAL/MISSING (reinstall NVGPU v1.3.0 .pkg)"
+    fi
+
+    if [[ -f "$NVGPU_LIB/libnvgpu_videotoolbox.dylib" && -f "$NVGPU_LIB/libnvidia-encode.dylib" && -f "$NVGPU_LIB/libnvcuvid.dylib" ]]; then
+        echo "VideoToolbox: OK (Blackwell 9th-Gen NVENC + NVDEC H.264/HEVC 8-bit & 10-bit)"
+    else
+        echo "VideoToolbox: MISSING ($NVGPU_LIB/libnvgpu_videotoolbox.dylib)"
+    fi
+
+    if [[ -x "$NVGPU_BIN/nvgpu-desktop" && -x "$NVGPU_BIN/nvgpu-old-displays" ]]; then
+        echo "Ext. Display: OK (nvgpu-desktop HDMI/DP scanout + ScreenCaptureKit bridge)"
+    else
+        echo "Ext. Display: MISSING ($NVGPU_BIN/nvgpu-desktop)"
+    fi
+
+    if [[ -x "$NVGPU_BIN/nvgpu-audiod" && -d "$NVGPU_SHARE/NVGPUAudio.driver" ]]; then
+        if ioreg -c NVGPUHDADriver -r -l 2>/dev/null | grep -q "NVGPUHDADriver"; then
+            echo "HDMI/DP HDA:  OK (NVGPUHDADriver attached + NVGPUAudio.driver staged)"
+        else
+            echo "HDMI/DP HDA:  STAGED (nvgpu-audiod + NVGPUAudio.driver ready; reboot to attach NVGPUHDADriver)"
+        fi
+    else
+        echo "HDMI/DP HDA:  MISSING ($NVGPU_BIN/nvgpu-audiod)"
     fi
 
     if [[ -f "$NVGPU_COMPUTE_DISK" ]]; then
@@ -379,7 +402,7 @@ cmd_doctor() {
     elif [[ -n "$vm_p" ]]; then
         echo "Session:      ACTIVE — Gaming (nv-vm pid ${vm_p% }) — do NOT hot-unplug or sleep"
     elif [[ -n "$b_p" ]]; then
-        echo "Session:      ACTIVE — Bare-Metal CUDA/Vulkan (nvgpu-brokerd pid ${b_p% }) — do NOT hot-unplug or sleep"
+        echo "Session:      ACTIVE — Bare-Metal CUDA (nvgpu-brokerd pid ${b_p% }) — do NOT hot-unplug or sleep"
     else
         echo "Session:      IDLE (safe to sleep or unplug eGPU)"
     fi
@@ -404,7 +427,7 @@ cmd_status() {
     elif [[ -n "$vm_p" ]]; then
         echo "Active Mode:            Gaming (nv-vm, pid ${vm_p% }) — DO NOT unplug eGPU"
     elif [[ -n "$b_p" ]]; then
-        echo "Active Mode:            Bare-Metal CUDA/Vulkan (nvgpu-brokerd, pid ${b_p% }) — DO NOT unplug eGPU"
+        echo "Active Mode:            Bare-Metal CUDA (nvgpu-brokerd, pid ${b_p% }) — DO NOT unplug eGPU"
     else
         echo "Active Mode:            Idle (safe to sleep or unplug eGPU)"
     fi
@@ -423,8 +446,6 @@ export_vm_env() {
     export NVGPU_VM_DIR
     export NVGPU_BROKER_BIN="${NVGPU_BROKER_BIN:-$NVGPU_BIN/nvgpu-brokerd}"
     export NVGPU_BROKER_SOCK
-    export NVGPU_SHADERD_BIN="${NVGPU_SHADERD_BIN:-$NVGPU_BIN/nvk-shaderd}"
-    export NVK_SHADERD_SOCK="${NVK_SHADERD_SOCK:-/tmp/nvk_shaderd.sock}"
     export NV_VM_BIN="${NV_VM_BIN:-$NVGPU_BIN/nv-vm}"
     export NV_VM_KERNEL="${NV_VM_KERNEL:-$NVGPU_VM_DIR/Image}"
     export NV_VM_DTB="${NV_VM_DTB:-$NVGPU_VM_DIR/nv_vm_vkd.dtb}"
@@ -456,6 +477,31 @@ cmd_compute() {
                     --disk-gb) disk_gb="$2"; shift 2 ;;
                     --ram-mb) ram_mb="$2"; shift 2 ;;
                     --skip-torch|--no-torch) skip_torch="--skip-torch"; shift ;;
+                    --profile)
+                        case "${2:-}" in
+                            default|comfyui|vllm|jupyter|all)
+                                extra_args+=("--profile" "$2")
+                                shift 2
+                                ;;
+                            *)
+                                echo "Invalid compute profile '${2:-}'. Expected: default|comfyui|vllm|jupyter|all" >&2
+                                exit 2
+                                ;;
+                        esac
+                        ;;
+                    --profile=*)
+                        local prof_val="${1#--profile=}"
+                        case "$prof_val" in
+                            default|comfyui|vllm|jupyter|all)
+                                extra_args+=("--profile" "$prof_val")
+                                shift
+                                ;;
+                            *)
+                                echo "Invalid compute profile '$prof_val'. Expected: default|comfyui|vllm|jupyter|all" >&2
+                                exit 2
+                                ;;
+                        esac
+                        ;;
                     --extra-pkg) extra_args+=("--extra-pkg" "$2"); shift 2 ;;
                     *) echo "Unknown compute init option: $1" >&2; exit 2 ;;
                 esac
@@ -565,26 +611,213 @@ cmd_vllm() {
     ' -- "$@"
 }
 
-cmd_llama() {
-    export_vm_env
-    local llama_bin="${NVGPU_LLAMA_BIN:-}"
-    if [[ -z "$llama_bin" ]]; then
-        for cand in "$NVGPU_BIN/llama-cli" "$NVGPU_BIN/llama-server" "$(command -v llama-cli 2>/dev/null || true)" "$(command -v llama-server 2>/dev/null || true)"; do
-            if [[ -n "$cand" && -x "$cand" ]]; then
-                llama_bin="$cand"
-                break
+resolve_llama_plan_py() {
+    local self_dir
+    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local cand
+    for cand in \
+        "$NVGPU_SHARE/nvgpu_llama_plan.py" \
+        "$self_dir/nvgpu_llama_plan.py"; do
+        if [[ -f "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+discover_llama_binary() {
+    local want_bin="$1"
+    local submode="$2"
+    local env_bin="${NVGPU_LLAMA_BIN:-}"
+
+    if [[ -n "$env_bin" ]]; then
+        if [[ -d "$env_bin" && -x "$env_bin/$want_bin" ]]; then
+            printf '%s\n' "$env_bin/$want_bin"
+            return 0
+        elif [[ -x "$env_bin" ]]; then
+            if [[ "$(basename "$env_bin")" == "$want_bin" ]]; then
+                printf '%s\n' "$env_bin"
+                return 0
+            elif [[ -x "$(dirname "$env_bin")/$want_bin" ]]; then
+                printf '%s\n' "$(dirname "$env_bin")/$want_bin"
+                return 0
+            elif [[ "$submode" == "cli" ]]; then
+                printf '%s\n' "$env_bin"
+                return 0
             fi
-        done
+        fi
     fi
-    if [[ -z "$llama_bin" || ! -x "$llama_bin" ]]; then
-        echo "[nvgpu] llama-cli / llama-server binary not found." >&2
-        echo "[nvgpu] Build llama.cpp with -DGGML_CUDA=ON -DGGML_METAL=ON against $NVGPU_LIB or set NVGPU_LLAMA_BIN=/path/to/llama-cli." >&2
+
+    local cand
+    for cand in \
+        "$HOME/Library/Application Support/NVGPU/bin/$want_bin" \
+        "$NVGPU_BIN/$want_bin" \
+        "$(command -v "$want_bin" 2>/dev/null || true)" \
+        "/Users/romanliutikov/.gemini/antigravity/scratch/llama.cpp/build-hybrid/bin/$want_bin"; do
+        if [[ -n "$cand" && -x "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+cmd_llama() {
+    local submode="cli"
+    local want_bin="llama-cli"
+    case "${1:-}" in
+        plan)
+            shift
+            local plan_py=""
+            if ! plan_py="$(resolve_llama_plan_py)"; then
+                echo "[nvgpu] Missing nvgpu_llama_plan.py (reinstall NVGPU .pkg)." >&2
+                exit 1
+            fi
+            exec python3 "$plan_py" --human "$@"
+            ;;
+        serve)
+            shift
+            submode="serve"
+            want_bin="llama-server"
+            ;;
+        bench)
+            shift
+            submode="bench"
+            want_bin="llama-bench"
+            ;;
+    esac
+
+    export_vm_env
+    local llama_bin=""
+    if ! llama_bin="$(discover_llama_binary "$want_bin" "$submode")"; then
+        echo "[nvgpu] $want_bin binary not found." >&2
+        echo "[nvgpu] Build llama.cpp with -DGGML_CUDA=ON -DGGML_METAL=ON -DCMAKE_CUDA_COMPILER=nvgpu-clang-cuda against $NVGPU_LIB or set NVGPU_LLAMA_BIN=/path/to/$want_bin." >&2
         exit 1
     fi
+
+    local user_args=("$@")
+    local extra_prefix=()
+
+    # Default --host 127.0.0.1 --port 8080 for `nvgpu llama serve` when --port is not passed
+    if [[ "$submode" == "serve" ]]; then
+        local has_port=0 has_host=0
+        local idx=0
+        while [[ $idx -lt ${#user_args[@]} ]]; do
+            case "${user_args[$idx]}" in
+                --port|--port=*) has_port=1 ;;
+                --host|--host=*) has_host=1 ;;
+            esac
+            idx=$((idx + 1))
+        done
+        if [[ "$has_port" == "0" ]]; then
+            [[ "$has_host" == "0" ]] && extra_prefix+=("--host" "127.0.0.1")
+            extra_prefix+=("--port" "8080")
+        fi
+    fi
+
+    # Automatic GGUF & VRAM-aware hybrid CUDA0/MTL0 split planning for llama-cli & llama-server
+    if [[ "$submode" == "cli" || "$submode" == "serve" ]]; then
+        local model_path="" ctx_val="" ctk_val="" ctv_val="" ub_val=""
+        local explicit_topology=0
+        local i=0 n="${#user_args[@]}"
+        while [[ $i -lt $n ]]; do
+            local a="${user_args[$i]}"
+            case "$a" in
+                -m|--model)
+                    if [[ $((i + 1)) -lt $n ]]; then
+                        model_path="${user_args[$((i + 1))]}"
+                        i=$((i + 2))
+                        continue
+                    fi
+                    ;;
+                --model=*)
+                    model_path="${a#--model=}"
+                    ;;
+                -c|--ctx-size)
+                    if [[ $((i + 1)) -lt $n ]]; then
+                        ctx_val="${user_args[$((i + 1))]}"
+                        i=$((i + 2))
+                        continue
+                    fi
+                    ;;
+                --ctx-size=*)
+                    ctx_val="${a#--ctx-size=}"
+                    ;;
+                -ctk|--cache-type-k)
+                    if [[ $((i + 1)) -lt $n ]]; then
+                        ctk_val="${user_args[$((i + 1))]}"
+                        i=$((i + 2))
+                        continue
+                    fi
+                    ;;
+                --cache-type-k=*)
+                    ctk_val="${a#--cache-type-k=}"
+                    ;;
+                -ctv|--cache-type-v)
+                    if [[ $((i + 1)) -lt $n ]]; then
+                        ctv_val="${user_args[$((i + 1))]}"
+                        i=$((i + 2))
+                        continue
+                    fi
+                    ;;
+                --cache-type-v=*)
+                    ctv_val="${a#--cache-type-v=}"
+                    ;;
+                -ub|--ubatch-size)
+                    if [[ $((i + 1)) -lt $n ]]; then
+                        ub_val="${user_args[$((i + 1))]}"
+                        i=$((i + 2))
+                        continue
+                    fi
+                    ;;
+                --ubatch-size=*)
+                    ub_val="${a#--ubatch-size=}"
+                    ;;
+                -ts|--tensor-split|--tensor-split=*|-dev|--device|--device=*)
+                    explicit_topology=1
+                    ;;
+            esac
+            i=$((i + 1))
+        done
+
+        local plan_py=""
+        if [[ -n "$model_path" && -f "$model_path" && "$explicit_topology" == "0" ]] && plan_py="$(resolve_llama_plan_py)"; then
+            local plan_invocation=(python3 "$plan_py" --args -m "$model_path")
+            [[ -n "$ctx_val" ]] && plan_invocation+=(-c "$ctx_val")
+            [[ -n "$ctk_val" ]] && plan_invocation+=(-ctk "$ctk_val")
+            [[ -n "$ctv_val" ]] && plan_invocation+=(-ctv "$ctv_val")
+            [[ -n "$ub_val" ]] && plan_invocation+=(-ub "$ub_val")
+            plan_invocation+=(-- "${user_args[@]}")
+
+            local planned_raw=""
+            if planned_raw="$("${plan_invocation[@]}" 2>/dev/null)"; then
+                local planned_flags=()
+                local line=""
+                while IFS= read -r line; do
+                    [[ -n "$line" ]] && planned_flags+=("$line")
+                done <<< "$planned_raw"
+                if [[ ${#planned_flags[@]} -gt 0 ]]; then
+                    echo "[nvgpu] Auto-split plan ($(basename "$model_path")): ${planned_flags[*]}" >&2
+                    extra_prefix+=("${planned_flags[@]}")
+                fi
+            fi
+        fi
+    fi
+
+    local final_args=()
+    [[ ${#extra_prefix[@]} -gt 0 ]] && final_args+=("${extra_prefix[@]}")
+    [[ ${#user_args[@]} -gt 0 ]] && final_args+=("${user_args[@]}")
+
+    if [[ "${NVGPU_LLAMA_DRY_RUN:-0}" == "1" ]]; then
+        printf '%s\n' "$llama_bin" "${final_args[@]}"
+        return 0
+    fi
+
     export NVGPU_SESSION_MODE="native"
     export DYLD_LIBRARY_PATH="$NVGPU_LIB${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
     export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
-    exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$llama_bin" "$@"
+    exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$llama_bin" "${final_args[@]}"
 }
 
 cmd_cuda_env() {
@@ -622,22 +855,14 @@ cmd_run() {
     if [[ "$mode" == "--" ]]; then
         shift
         export NVGPU_SESSION_MODE="native"
-        export VK_ICD_FILENAMES="$NVGPU_ICD"
-        export VK_DRIVER_FILES="$NVGPU_ICD"
-        export VK_LOADER_DRIVERS_SELECT="*nouveau*"
-        export MESA_DISK_CACHE_DATABASE="${MESA_DISK_CACHE_DATABASE:-1}"
-        export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-4G}"
+        export DYLD_LIBRARY_PATH="$NVGPU_LIB${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
         export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
         exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$@"
     fi
 
     if [[ "$mode" != "--steam" && "$mode" != "--steam-app" && "$mode" != "--wine" ]]; then
         export NVGPU_SESSION_MODE="native"
-        export VK_ICD_FILENAMES="$NVGPU_ICD"
-        export VK_DRIVER_FILES="$NVGPU_ICD"
-        export VK_LOADER_DRIVERS_SELECT="*nouveau*"
-        export MESA_DISK_CACHE_DATABASE="${MESA_DISK_CACHE_DATABASE:-1}"
-        export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-4G}"
+        export DYLD_LIBRARY_PATH="$NVGPU_LIB${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
         export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
         exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$@"
     fi
@@ -798,8 +1023,9 @@ PY
     export WINEDLLPATH="$dll_root:$wine_dir/lib/wine"
     local win_dll_x64="Z:${dll_root//\//\\}\\x86_64-windows"
     export WINEPATH="${WINEPATH:+${WINEPATH};}${win_dll_x64}"
-    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}nvcuda=b"
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}nvcuda,nvoptix=b"
     export NVGPU_LIBCUDA_PATH="${NVGPU_LIBCUDA_PATH:-$NVGPU_LIB/libcuda.dylib}"
+    export NVGPU_LIBNVOPTIX_PATH="${NVGPU_LIBNVOPTIX_PATH:-$NVGPU_LIB/libnvoptix.dylib}"
 
     export DXVK_STATE_CACHE_PATH="${DXVK_STATE_CACHE_PATH:-$cache_base/dxvk-cache}"
     mkdir -p "$DXVK_STATE_CACHE_PATH"
@@ -852,6 +1078,260 @@ PY
     fi
 }
 
+discover_blender_exe() {
+    if [[ -n "${NVGPU_BLENDER_EXE:-}" && -f "$NVGPU_BLENDER_EXE" ]]; then
+        printf '%s\n' "$NVGPU_BLENDER_EXE"
+        return 0
+    fi
+
+    local fixed="$HOME/Library/Application Support/NVGPU/apps/blender/blender.exe"
+    if [[ -f "$fixed" ]]; then
+        printf '%s\n' "$fixed"
+        return 0
+    fi
+
+    local cands=()
+    local base_dir cand
+    local old_nullglob
+    old_nullglob="$(shopt -p nullglob || true)"
+    shopt -s nullglob
+    for base_dir in \
+        "$HOME/Library/Application Support/NVGPU/apps" \
+        "$HOME/Applications" \
+        "$HOME/Downloads"; do
+        [[ -d "$base_dir" ]] || continue
+        for cand in "$base_dir"/blender-*-windows-x64/blender.exe; do
+            [[ -f "$cand" ]] && cands+=("$cand")
+        done
+    done
+    eval "$old_nullglob"
+
+    if [[ ${#cands[@]} -eq 0 ]]; then
+        return 1
+    elif [[ ${#cands[@]} -eq 1 ]]; then
+        printf '%s\n' "${cands[0]}"
+        return 0
+    fi
+
+    python3 - "${cands[@]}" <<'PY'
+import re, sys
+from pathlib import Path
+
+def sort_key(p: str):
+    parent = Path(p).parent.name
+    nums = [int(x) for x in re.findall(r"\d+", parent)]
+    return (nums, Path(p).stat().st_mtime_ns)
+
+print(max(sys.argv[1:], key=sort_key))
+PY
+}
+
+cmd_blender() {
+    local blender_exe=""
+    if ! blender_exe="$(discover_blender_exe)"; then
+        cat >&2 <<EOF
+[nvgpu] Portable Windows x64 Blender (blender.exe) not found.
+[nvgpu] Extract portable Windows x64 Blender (e.g. blender-5.0.1-windows-x64.zip) to one of:
+  1. $HOME/Library/Application Support/NVGPU/apps/blender/blender.exe
+  2. $HOME/Library/Application Support/NVGPU/apps/blender-<version>-windows-x64/blender.exe
+  3. $HOME/Applications/blender-<version>-windows-x64/blender.exe  (or $HOME/Downloads/)
+[nvgpu] Or set NVGPU_BLENDER_EXE=/path/to/blender.exe
+EOF
+        return 1
+    fi
+
+    local has_gpu_backend=0
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --gpu-backend|--gpu-backend=*)
+                has_gpu_backend=1
+                break
+                ;;
+        esac
+    done
+
+    local b_args=()
+    if [[ "$has_gpu_backend" == "0" ]]; then
+        b_args+=("--gpu-backend" "vulkan")
+    fi
+    [[ $# -gt 0 ]] && b_args+=("$@")
+
+    if [[ "${NVGPU_BLENDER_DRY_RUN:-0}" == "1" ]]; then
+        printf '%s\n' "$blender_exe" "${b_args[@]}"
+        return 0
+    fi
+
+    cmd_run --wine "$blender_exe" "${b_args[@]}"
+}
+
+cmd_video() {
+    [[ "${1:-}" == "--" ]] && shift
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: nvgpu video <command> [args...]" >&2
+        echo "Example: nvgpu video ffmpeg -hwaccel videotoolbox -i in.mp4 -c:v hevc_videotoolbox -b:v 8M out.mp4" >&2
+        exit 2
+    fi
+
+    local vt_dylib="$NVGPU_LIB/libnvgpu_videotoolbox.dylib"
+    if [[ ! -f "$vt_dylib" ]]; then
+        echo "[nvgpu] Missing $vt_dylib (reinstall NVGPU v1.3.0 .pkg)." >&2
+        exit 1
+    fi
+
+    local target_bin=""
+    if [[ "$1" == */* ]]; then
+        target_bin="$1"
+    else
+        target_bin="$(command -v "$1" 2>/dev/null || true)"
+    fi
+    if [[ -z "$target_bin" || ! -x "$target_bin" ]]; then
+        echo "[nvgpu] Command not found or not executable: $1" >&2
+        exit 1
+    fi
+    case "$target_bin" in
+        /usr/bin/*|/bin/*|/usr/sbin/*|/sbin/*|/System/*)
+            echo "[nvgpu] Refusing SIP-protected Apple binary '$target_bin' (macOS strips DYLD_INSERT_LIBRARIES on /usr/bin & /System)." >&2
+            echo "[nvgpu] Pass a non-SIP binary such as Homebrew ffmpeg (/opt/homebrew/bin/ffmpeg) or HandBrakeCLI." >&2
+            exit 1
+            ;;
+    esac
+
+    shift
+    export_vm_env
+    export NVGPU_SESSION_MODE="vm"
+    export NVGPU_LIBCUDA_PATH="${NVGPU_LIBCUDA_PATH:-$NVGPU_LIB/libcuda.dylib}"
+    export NVGPU_VT_LIB="$vt_dylib"
+    export DYLD_LIBRARY_PATH="$NVGPU_LIB${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+    export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+    exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$target_bin" "$@"
+}
+
+cmd_desktop() {
+    local dbin="$NVGPU_BIN/nvgpu-desktop"
+    if [[ ! -x "$dbin" ]]; then
+        echo "[nvgpu] Missing $dbin (reinstall NVGPU v1.3.0 .pkg)." >&2
+        exit 1
+    fi
+    for arg in "$@"; do
+        case "$arg" in
+            -h|--help)
+                exec "$dbin" --help
+                ;;
+        esac
+    done
+    export_vm_env
+    export NVGPU_SESSION_MODE="native"
+    export DYLD_LIBRARY_PATH="$NVGPU_LIB${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+    export DYLD_FALLBACK_LIBRARY_PATH="$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+    exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$dbin" "$@"
+}
+
+cmd_clean_displays() {
+    local cbin="$NVGPU_BIN/nvgpu-old-displays"
+    if [[ ! -x "$cbin" ]]; then
+        echo "[nvgpu] Missing $cbin (reinstall NVGPU v1.3.0 .pkg)." >&2
+        exit 1
+    fi
+    case "${1:-}" in
+        ""|--list)
+            exec "$cbin"
+            ;;
+        --forget|--forget-all)
+            local bak="${2:-/tmp/nvgpu_colorsync_devices.plist.bak}"
+            if [[ "$(id -u)" -eq 0 ]]; then
+                exec "$cbin" --forget-all "$bak"
+            else
+                exec sudo "$cbin" --forget-all "$bak"
+            fi
+            ;;
+        -h|--help)
+            echo "Usage: nvgpu clean-displays [--list | --forget [backup_path]]"
+            return 0
+            ;;
+        *)
+            exec "$cbin" "$@"
+            ;;
+    esac
+}
+
+cmd_sound() {
+    local abin="$NVGPU_BIN/nvgpu-audiod"
+    local hal_src="$NVGPU_SHARE/NVGPUAudio.driver"
+    local hal_dst="/Library/Audio/Plug-Ins/HAL/NVGPUAudio.driver"
+    if [[ ! -x "$abin" ]]; then
+        echo "[nvgpu] Missing $abin (reinstall NVGPU v1.3.0 .pkg)." >&2
+        exit 1
+    fi
+    local sub="${1:-status}"
+    shift || true
+    case "$sub" in
+        status)
+            exec "$abin" --status
+            ;;
+        probe)
+            exec "$abin" --probe
+            ;;
+        on|start)
+            if [[ ! -d "$hal_src" ]]; then
+                echo "[nvgpu] Missing $hal_src (reinstall NVGPU v1.3.0 .pkg)." >&2
+                exit 1
+            fi
+            local need_hal=0
+            if [[ ! -f "$hal_dst/Contents/MacOS/NVGPUAudio" ]] || ! cmp -s "$hal_src/Contents/MacOS/NVGPUAudio" "$hal_dst/Contents/MacOS/NVGPUAudio"; then
+                need_hal=1
+            fi
+            if [[ "$need_hal" == "1" ]]; then
+                echo "[nvgpu] Installing CoreAudio HAL plug-in -> $hal_dst (requires sudo)..."
+                if [[ "$(id -u)" -eq 0 ]]; then
+                    mkdir -p "/Library/Audio/Plug-Ins/HAL"
+                    rm -rf "$hal_dst"
+                    cp -R "$hal_src" "$hal_dst"
+                    chown -R root:wheel "$hal_dst"
+                    chmod -R 755 "$hal_dst"
+                    launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod 2>/dev/null || true
+                else
+                    sudo /bin/sh -c "mkdir -p '/Library/Audio/Plug-Ins/HAL' && rm -rf '$hal_dst' && cp -R '$hal_src' '$hal_dst' && chown -R root:wheel '$hal_dst' && chmod -R 755 '$hal_dst' && (launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod 2>/dev/null || true)"
+                fi
+                sleep 0.5
+            fi
+            if ! pgrep -x nvgpu-audiod >/dev/null 2>&1; then
+                nohup "$abin" "$@" >>/tmp/nvgpu_audiod.log 2>&1 &
+                sleep 0.4
+            fi
+            exec "$abin" --status
+            ;;
+        off|stop)
+            local remove_hal=0
+            if [[ "${1:-}" == "--uninstall" ]]; then
+                remove_hal=1
+            fi
+            if pgrep -x nvgpu-audiod >/dev/null 2>&1; then
+                pkill -TERM -x nvgpu-audiod 2>/dev/null || true
+                local w=0
+                while pgrep -x nvgpu-audiod >/dev/null 2>&1 && [[ $w -lt 30 ]]; do
+                    sleep 0.1
+                    w=$((w + 1))
+                done
+            fi
+            if [[ "$remove_hal" == "1" && -d "$hal_dst" ]]; then
+                echo "[nvgpu] Removing $hal_dst ..."
+                if [[ "$(id -u)" -eq 0 ]]; then
+                    rm -rf "$hal_dst"
+                    launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod 2>/dev/null || true
+                else
+                    sudo /bin/sh -c "rm -rf '$hal_dst' && (launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod 2>/dev/null || true)"
+                fi
+            fi
+            exec "$abin" --status
+            ;;
+        *)
+            echo "Usage: nvgpu sound <status|on|off [--uninstall]|probe>" >&2
+            exit 2
+            ;;
+    esac
+}
+
 cmd_uninstall() {
     local from_gui=0
     while [[ $# -gt 0 ]]; do
@@ -864,10 +1344,20 @@ cmd_uninstall() {
         echo "Please run uninstall with sudo: sudo nvgpu uninstall" >&2
         exit 1
     fi
-    if pgrep -x nv-vm >/dev/null 2>&1 || pgrep -x nvgpu-brokerd >/dev/null 2>&1; then
-        echo "Refusing to uninstall while nv-vm or nvgpu-brokerd is active." >&2
+    if pgrep -x nv-vm >/dev/null 2>&1 || pgrep -x nvgpu-brokerd >/dev/null 2>&1 || pgrep -x nvgpu-desktop >/dev/null 2>&1; then
+        echo "Refusing to uninstall while nv-vm, nvgpu-brokerd, or nvgpu-desktop is active." >&2
         echo "Stop all running GPU apps/sessions cleanly first (never use kill -9)." >&2
         exit 1
+    fi
+    if pgrep -x nvgpu-audiod >/dev/null 2>&1; then
+        echo "Stopping nvgpu-audiod cleanly..."
+        pkill -TERM -x nvgpu-audiod 2>/dev/null || true
+        sleep 0.4
+    fi
+    if [[ -d "/Library/Audio/Plug-Ins/HAL/NVGPUAudio.driver" ]]; then
+        echo "Removing CoreAudio HAL plug-in /Library/Audio/Plug-Ins/HAL/NVGPUAudio.driver ..."
+        rm -rf "/Library/Audio/Plug-Ins/HAL/NVGPUAudio.driver"
+        launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall coreaudiod 2>/dev/null || true
     fi
     echo "Unloading NVGPUDirect.kext (if loaded)..."
     kmutil unload -b com.local.driver.NVGPUDirect 2>/dev/null || true
@@ -882,7 +1372,7 @@ cmd_uninstall() {
     echo "Removing runtime files..."
     rm -rf "$NVGPU_HOME"
     rm -rf "/Applications/NVGPU Monitor.app"
-    rm -f "$NVGPU_ICD"
+    rm -f /usr/local/share/vulkan/icd.d/nouveau_icd.json
     rm -f /usr/local/bin/nvgpu
     echo ""
     echo "NVGPU uninstalled. Reboot to finalize kernel collection removal."
@@ -895,6 +1385,11 @@ case "${1:-}" in
     status)       shift; cmd_status "$@" ;;
     setup)        shift; cmd_setup "$@" ;;
     run)          shift; cmd_run "$@" ;;
+    blender)      shift; cmd_blender "$@" ;;
+    video)        shift; cmd_video "$@" ;;
+    desktop)      shift; cmd_desktop "$@" ;;
+    clean-displays) shift; cmd_clean_displays "$@" ;;
+    sound)        shift; cmd_sound "$@" ;;
     compute)      shift; cmd_compute "$@" ;;
     python)       shift; cmd_python "$@" ;;
     uv)           shift; cmd_uv "$@" ;;

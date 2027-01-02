@@ -5,12 +5,12 @@ are licensed under the MIT License.
 
 Bundled third-party open-source components retain their respective licenses:
   - Linux kernel & NVIDIA open-gpu-kernel-modules (GPLv2 / MIT-GPLv2 dual license)
-  - Mesa NVK / NAK (MIT)
   - zstd (BSD-3-Clause / GPLv2 dual license)
-  - SPIRV-Tools (Apache-2.0)
   - VKD3D-Proton (LGPL-2.1)
   - DXVK (zlib)
   - DXVK-NVAPI (MIT)
+  - FFmpeg nv-codec-headers / ffnvcodec (MIT, Copyright NVIDIA Corporation)
+  - Windfall / mickys/nvenc VideoToolbox, virtual-display & HDA CoreAudio adaptations (MIT)
 
 Proprietary NVIDIA 620.85.02 GSP-RM firmware blobs and ARM64 Linux userspace libraries
 are NOT included in this public package and are fetched directly from NVIDIA via

@@ -5,9 +5,10 @@ Self-contained macOS `.pkg` installer, unified `nvgpu` CLI, zero-dependency NVID
 ## Supported Hardware & macOS Version
 - **Mac:** Apple Silicon (`arm64`)
 - **macOS:** **macOS 15.x (Sequoia, KPI 24.0)** — enforced by the `.pkg` installer and `preinstall` check so a mismatched kext can never break boot on a major macOS upgrade.
-- **GPU:** NVIDIA GeForce **RTX 50-series (Blackwell GB20x)** in a USB4/Thunderbolt PCIe enclosure:
+- **GPU:** NVIDIA **GeForce RTX 50-series & RTX PRO Blackwell (GB20x)** in a USB4/Thunderbolt PCIe enclosure:
   - **RTX 5070 (GB205, `0x2f04`)** — silicon-verified
-  - PCI IDs staged for **RTX 5090 (`0x2b85`), RTX 5090 D (`0x2b87`), RTX 5080 (`0x2c02`), RTX 5070 Ti (`0x2c05`), RTX 5060 Ti (`0x2d04`), RTX 5060 (`0x2d05`)** *(see [patches/rtx50_series_generalize.md](patches/rtx50_series_generalize.md))*
+  - **GeForce RTX 50-series PCI IDs:** RTX 5090 (`0x2b85`), RTX 5090 D (`0x2b87`), RTX 5080 (`0x2c02`), RTX 5070 Ti (`0x2c05`), RTX 5060 Ti (`0x2d04`), RTX 5060 (`0x2d05`), RTX 5050 (`0x2d83`)
+  - **RTX PRO Blackwell Workstation PCI IDs:** RTX PRO 6000 (`0x2bb1`), RTX PRO 6000 Max-Q (`0x2bb4`), RTX PRO 5000 (`0x2bb3`), RTX PRO 4500 (`0x2c31`), RTX PRO 4000 (`0x2c34`), RTX PRO 2000 (`0x2d30`) *(see [patches/rtx50_series_generalize.md](patches/rtx50_series_generalize.md))*
 
 ---
 
@@ -51,7 +52,7 @@ Because `NVGPUDirect.kext` is an ad-hoc / self-signed `arm64e` kernel extension,
 - **Laptop Frame Generation:** `Automatic (Non-DLSS-FG Games)` / `Always On (Force 2× When DLSS-FG Off)` / `Off`.
 - **Performance Overlay (HUD):** `Off` / `Top-Left` / `Top-Right` / `Bottom-Left` / `Bottom-Right`.
 - **Automatic & Manual Self-Updates (`auto_update=on|off`):** Background GitHub Releases update checker + Apple CryptoKit SHA-256 verification while idle (plus manual **Check for Updates…**), paired with cached VM overlay relinking (`nvgpu_firmware.py --relink-vm`) so `.pkg` upgrades update `/bin/nvidia-vkd` in `<0.2s` without re-downloading NVIDIA's `.run`.
-- **Safe Sleep & Unplug Protection:** **Outline GPU** = idle & safe to sleep/unplug; **Filled GPU with bolt** = `nv-vm` or `nvgpu-brokerd` active (do not hot-unplug); **Dimmed GPU** = no eGPU attached. Intercepts macOS sleep via `IORegisterForSystemPower` and halts GSP cleanly via `SIGTERM`.
+- **Safe Sleep, Hotplug & Crash-Loop Protection:** **Outline GPU** = idle & safe to sleep/unplug; **Filled GPU with bolt** = `nv-vm` or `nvgpu-brokerd` active (do not hot-unplug); **Warning triangle** = pending kext reboot or session error (click **What Went Wrong…**); **Dimmed GPU** = no eGPU attached. Uses zero-polling `IOServiceAddMatchingNotification` hotplug watchers, open-menu-only live GPU telemetry (`% · °C · W · MHz · VRAM`), active `"In use by …"` app attribution before safe stop, a `kern.bootsessionuuid` panic-loop circuit breaker, `SMAppService` Launch at Login, and `IORegisterForSystemPower` sleep interception.
 
 *(Explicit startup environment variables like `NVGPU_METALFX_UPSCALE`, `NVGPU_METALFX_CAS`/`NVGPU_CAS_SHARPEN`, `NVGPU_MAC_FG`, and `NV_HUD` override the menu-bar setting for that launch.)*
 
@@ -81,6 +82,22 @@ eval "$(nvgpu cuda-env --bare-metal)"
 nvgpu llama -m model.gguf -ngl 99
 ```
 
+## VideoToolbox (`NVENC`/`NVDEC`), External Monitor Scanout & HDMI/DP Audio
+```bash
+# Hardware H.264 / HEVC (8-bit & 10-bit Main10) decode + encode on Blackwell via VideoToolbox
+nvgpu video ffmpeg -hwaccel videotoolbox -i input.mp4 -c:v hevc_videotoolbox -b:v 8M output.mp4
+
+# Probe physical HDMI/DP outputs or extend macOS desktop onto an eGPU-attached monitor (up to 4K60 / 144 Hz+)
+nvgpu desktop --list
+nvgpu desktop                  # extend macOS desktop (--only, --left, --mode WxH@Hz, --hw-cursor)
+nvgpu clean-displays           # inspect / clean (--forget) stale ColorSync virtual-display entries
+
+# 48 kHz stereo PCM CoreAudio output over DisplayPort / HDMI (NVGPUHDADriver + NVGPUAudio.driver)
+nvgpu sound status
+nvgpu sound on
+nvgpu sound off
+```
+
 ## Optional Gaming & System CLI Usage
 ```bash
 nvgpu doctor
@@ -89,7 +106,7 @@ nvgpu status
 nvgpu run --steam
 nvgpu run --steam-app 1643320
 nvgpu run --wine /path/to/game.exe
-nvgpu run -- ./my_vulkan_app
+nvgpu run -- ./my_cuda_app
 sudo nvgpu uninstall
 ```
 
@@ -106,9 +123,8 @@ sudo nvgpu uninstall
 
 ---
 
-## Related Repositories (Five-Repo NVGPU Stack)
+## Related Repositories (Four-Repo NVGPU Stack)
 - **[`nvgpu-apple-kext`](https://github.com/roman01la/nvgpu-apple-kext)** — `NVGPUDirect.kext` (`arm64e`), GSP-RM firmware/compute runtime, bare-metal CUDA 13 (`libcudart` / `libcublas` / `cuBLASLt`), and `nvgpu-brokerd`.
-- **[`nvidia-linux-icd`](https://github.com/roman01la/nvidia-linux-icd)** — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running official NVIDIA `620.85.02` ARM64 Vulkan + native ARM64 VKD3D-Proton 3.2.
+- **[`nvidia-linux-icd`](https://github.com/roman01la/nvidia-linux-icd)** — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running official NVIDIA `620.85.02` ARM64 Vulkan + native ARM64 VKD3D-Proton 3.2 + Linux CUDA 13 / PyTorch compute mode + universal `libcuda.dylib`.
 - **[`win-stack`](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, Authenticode `nvngx`, and `nvcuda` shim.
-- **[`mesa-nvk-macos`](https://github.com/roman01la/mesa-nvk-macos)** — Native macOS port of open-source Mesa NVK + NAK producing Universal `libvulkan_nouveau.dylib`.
 - **`nvgpu-installer`** *(this repo)* — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app.
