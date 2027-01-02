@@ -13,8 +13,8 @@ Self-contained macOS `.pkg` installer, unified `nvgpu` CLI, zero-dependency NVID
 
 ## Quick Start (Zero Terminal After SIP Setup)
 
-### Step 1: Lower Boot Security & Disable SIP (One-Time, Recovery OS)
-Because `NVGPUDirect.kext` is an ad-hoc signed `arm64e` kernel extension, Apple Silicon requires disabling SIP once in Recovery OS (1TR):
+### Step 1: Lower Boot Security & Allow Self-Signed Kexts (One-Time, Recovery OS)
+Because `NVGPUDirect.kext` is an ad-hoc / self-signed `arm64e` kernel extension, disable SIP's kext-signing check once in Recovery OS (1TR) — **keeping the rest of SIP enabled**:
 
 1. Shut down your Mac completely.
 2. Press and **hold the Power button** until *"Loading startup options"* appears.
@@ -25,8 +25,9 @@ Because `NVGPUDirect.kext` is an ad-hoc signed `arm64e` kernel extension, Apple 
    - Check **"Allow user management of kernel extensions from identified developers"** → **OK**.
 5. Open **Utilities → Terminal** and run:
    ```bash
-   csrutil disable
+   csrutil enable --without kext
    ```
+   *(Keeps SIP Filesystem, Signed System Volume, `task_for_pid`/Debugging, DTrace, and NVRAM protections enabled while allowing self-signed kexts; full `csrutil disable` is also supported.)*
 6. Reboot into macOS.
 
 ### Step 2: Double-Click the `.pkg`

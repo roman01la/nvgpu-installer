@@ -35,7 +35,7 @@
 
     <choice id="choice_kext"
             title="NVGPUDirect Kernel Extension (arm64e)"
-            description="Installs NVGPUDirect.kext v1.2.4 into /Library/Extensions for RTX 50-series (Blackwell) USB4/Thunderbolt eGPUs. Requires Reduced Security + SIP disabled in Recovery OS."
+            description="Installs NVGPUDirect.kext v1.2.4 into /Library/Extensions for RTX 50-series (Blackwell) USB4/Thunderbolt eGPUs. Requires Reduced Security + 'csrutil enable --without kext' (or SIP disabled) in Recovery OS."
             start_selected="true"
             enabled="false">
         <pkg-ref id="com.local.nvgpu.kext"/>

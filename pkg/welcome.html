@@ -17,7 +17,7 @@
 <ul>
   <li><strong>Apple Silicon Mac</strong> running <strong>macOS 15.x (Sequoia)</strong> (KPI 24.0 pinned)</li>
   <li><strong>NVIDIA GeForce RTX 50-series (Blackwell)</strong> in a USB4/Thunderbolt PCIe enclosure <em>(RTX 5070 / GB205 silicon-verified; RTX 5090 / 5080 / 5070 Ti / 5060 Ti / 5060 PCI IDs included)</em></li>
-  <li><strong>Reduced Security + SIP disabled</strong> in Recovery OS (1TR) before installing — see the next screen for exact steps</li>
+  <li><strong>Reduced Security + Kext Signing disabled</strong> (<code>csrutil enable --without kext</code>, keeping the rest of SIP enabled) in Recovery OS (1TR) before installing — see the next screen for exact steps</li>
 </ul>
 
 <p>Zero Homebrew, Xcode, Rust, or Meson dependencies are required on your Mac.</p>

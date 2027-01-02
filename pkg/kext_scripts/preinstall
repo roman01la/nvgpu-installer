@@ -25,15 +25,15 @@ if pgrep -x nv-vm >/dev/null 2>&1 || pgrep -x nvgpu-brokerd >/dev/null 2>&1; the
     exit 1
 fi
 
-# 4. Verify SIP is disabled so kmutil can link ad-hoc arm64e kext into AuxKC
-SIP_STATUS="$(csrutil status 2>&1 || true)"
+# 4. Verify SIP kext-signing enforcement is disabled so kmutil can link ad-hoc arm64e kext into AuxKC
+SIP_STATUS="$("${NVGPU_CSRUTIL_BIN:-csrutil}" status 2>&1 || true)"
 case "$SIP_STATUS" in
-    *"disabled"*)
+    *"status: disabled"*|*"Kext Signing: disabled"*)
         ;;
     *)
-        echo "System Integrity Protection (SIP) must be disabled in Recovery OS (1TR) before installing NVGPUDirect.kext." >&2
+        echo "SIP kext-signing enforcement must be disabled in Recovery OS (1TR) before installing NVGPUDirect.kext." >&2
         echo "Detected: $SIP_STATUS" >&2
-        echo "Boot into Recovery OS -> Startup Security Utility (Reduced Security + allow kexts) -> Terminal: csrutil disable" >&2
+        echo "Boot into Recovery OS -> Startup Security Utility (Reduced Security + allow kexts) -> Terminal: csrutil enable --without kext" >&2
         exit 1
         ;;
 esac

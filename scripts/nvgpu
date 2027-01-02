@@ -289,10 +289,19 @@ cmd_doctor() {
     fi
 
     local sip
-    sip="$(csrutil status 2>&1 || true)"
-    echo "SIP:          $sip"
-    if [[ "$sip" == *"enabled"* && "$sip" != *"disabled"* ]]; then
-        echo "  [FAIL] SIP is enabled. Disable SIP in Recovery OS (1TR): csrutil disable"
+    sip="$("${NVGPU_CSRUTIL_BIN:-csrutil}" status 2>&1 || true)"
+    if [[ "$sip" == *"status: disabled"* ]]; then
+        echo "SIP:          OK (disabled)"
+    elif [[ "$sip" == *"Kext Signing: disabled"* ]]; then
+        if [[ "$sip" == *"Filesystem Protections: enabled"* || "$sip" == *"Debugging Restrictions: enabled"* ]]; then
+            echo "SIP:          OK (SIP enabled; Kext Signing disabled via --without kext)"
+        else
+            echo "SIP:          OK (Kext Signing disabled)"
+        fi
+    else
+        local sip_first="${sip%%$'\n'*}"
+        echo "SIP:          ${sip_first:-$sip}"
+        echo "  [FAIL] SIP kext signing is enabled. Run in Recovery OS (1TR): csrutil enable --without kext (keeps SIP enabled, or csrutil disable)"
         ok=0
     fi
 

@@ -10,15 +10,15 @@
 </style>
 </head>
 <body>
-<h2>Prerequisite: Lower Boot Security &amp; Disable SIP (One-Time, Recovery OS)</h2>
-<p>Because <code>NVGPUDirect.kext</code> is an ad-hoc signed <code>arm64e</code> kernel extension, macOS will reject it unless SIP is disabled first:</p>
+<h2>Prerequisite: Lower Boot Security &amp; Allow Self-Signed Kexts (One-Time, Recovery OS)</h2>
+<p>Because <code>NVGPUDirect.kext</code> is an ad-hoc / self-signed <code>arm64e</code> kernel extension, disable SIP's kext-signing check in Recovery OS while keeping the rest of SIP enabled:</p>
 <ol>
   <li>Shut down your Mac completely.</li>
   <li>Press and <strong>hold the Power button</strong> until <em>"Loading startup options"</em> appears.</li>
   <li>Click <strong>Options → Continue</strong> and authenticate.</li>
   <li>Open <strong>Utilities → Startup Security Utility</strong> → select your macOS disk → <strong>Security Policy…</strong> → choose <strong>Reduced Security</strong> and check <strong>"Allow user management of kernel extensions from identified developers"</strong> → click OK.</li>
-  <li>Open <strong>Utilities → Terminal</strong> and run:
-    <pre>csrutil disable</pre>
+  <li>Open <strong>Utilities → Terminal</strong> and run (keeps Filesystem, SSV, Debugging, DTrace, and NVRAM SIP protections enabled; full <code>csrutil disable</code> also works):
+    <pre>csrutil enable --without kext</pre>
   </li>
   <li>Reboot back into macOS and run this installer.</li>
 </ol>
