@@ -111,6 +111,7 @@ mkdir -p "$OUT_DIR" \
     "$STAGE/runtime_root/Library/Application Support/NVGPU/share" \
     "$STAGE/runtime_root/usr/local/bin" \
     "$STAGE/menubar_root/Applications/NVGPU Monitor.app/Contents/MacOS" \
+    "$STAGE/menubar_root/Applications/NVGPU Monitor.app/Contents/Resources" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/x86_64-windows" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/i386-windows" \
     "$STAGE/wine_root/Library/Application Support/NVGPU/wine-dlls/x86_64-unix" \
@@ -427,6 +428,7 @@ swiftc -O -target arm64-apple-macosx15.0 \
     "$ROOT/menubar/NVGPUMonitor.swift" \
     -o "$APP_BUNDLE/Contents/MacOS/NVGPU Monitor"
 cp "$ROOT/menubar/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+cp "$ROOT/menubar/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 codesign -f -s - "$APP_BUNDLE"
 
 # 4. Stage Windows Gaming Layer (d3d12-vm-proxy, DXVK 3.2.1, DXVK-NVAPI, open-source nvngx, nvcuda, HAGS shim, thunk ICD)
