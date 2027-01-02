@@ -284,9 +284,9 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             isMenuCurrentlyOpen = true
             loadSettings()
             syncLoginItemMenuState()
-            refreshSteamDiscovery()
             syncSettingsMenuState()
             rebuildSteamMenus()
+            refreshSteamDiscoveryAsync()
             refreshStatus()
             startOpenMenuTelemetry()
         }
@@ -604,6 +604,28 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         activeGames = discoverInstalledGames(for: activeWrapper)
     }
 
+    private func refreshSteamDiscoveryAsync() {
+        let savedSteamApp = settings["steam_app"] ?? ""
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let wrappers = self.discoverSteamWrappers()
+            let chosen: SteamWrapper?
+            if !savedSteamApp.isEmpty,
+               let custom = self.resolveWrapper(at: savedSteamApp, requireSteam: false) {
+                chosen = custom
+            } else {
+                chosen = wrappers.first
+            }
+            let games = self.discoverInstalledGames(for: chosen)
+            DispatchQueue.main.async {
+                self.detectedWrappers = wrappers
+                self.activeWrapper = chosen
+                self.activeGames = games
+                self.rebuildSteamMenus()
+            }
+        }
+    }
+
     private func rebuildSteamMenus() {
         let busy = isInstallingRuntime || isCheckingOrInstallingUpdate
         if let w = activeWrapper, w.steamExe != nil {
@@ -895,10 +917,14 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.standardError = pipe
         do {
             try p.run()
-            p.waitUntilExit()
+            // Drain stdout/stderr pipe BEFORE waitUntilExit() so outputs >64 KB
+            // (e.g. `ps -axo comm=,args=` with long Chromium command lines) never deadlock.
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            try? pipe.fileHandleForReading.close()
+            p.waitUntilExit()
             return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
         } catch {
+            try? pipe.fileHandleForReading.close()
             return (-1, error.localizedDescription)
         }
     }
@@ -2405,28 +2431,33 @@ final class NVGPUMonitorApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func stopEgpuSafely() {
-        let vPids = vmPids()
-        let bPids = brokerPids()
-        let isComputeMode = !vPids.isEmpty && FileManager.default.fileExists(atPath: computeSock)
-        let kextState = inspectKextStateNative()
-        let activeApps = discoverSessionClientPrograms(
-            directClients: kextState.directClientNames,
-            vPids: vPids,
-            bPids: bPids,
-            isComputeMode: isComputeMode
-        )
-        if !activeApps.isEmpty {
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "Programs Are Using the eGPU"
-            alert.informativeText = "\(activeApps.joined(separator: ", ")) will close or lose GPU access, and any unsaved work may be lost."
-            alert.addButton(withTitle: "Stop eGPU Safely")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.gracefulStopEgpu(timeoutSeconds: 25.0)
+            guard let self = self else { return }
+            let vPids = self.vmPids()
+            let bPids = self.brokerPids()
+            let isComputeMode = !vPids.isEmpty && FileManager.default.fileExists(atPath: self.computeSock)
+            let kextState = self.inspectKextStateNative()
+            let activeApps = self.discoverSessionClientPrograms(
+                directClients: kextState.directClientNames,
+                vPids: vPids,
+                bPids: bPids,
+                isComputeMode: isComputeMode
+            )
+            DispatchQueue.main.async {
+                if !activeApps.isEmpty {
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "Programs Are Using the eGPU"
+                    alert.informativeText = "\(activeApps.joined(separator: ", ")) will close or lose GPU access, and any unsaved work may be lost."
+                    alert.addButton(withTitle: "Stop eGPU Safely")
+                    alert.addButton(withTitle: "Cancel")
+                    guard alert.runModal() == .alertFirstButtonReturn else { return }
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.gracefulStopEgpu(timeoutSeconds: 25.0)
+                }
+            }
         }
     }
 

@@ -1009,10 +1009,15 @@ PY
     fi
 
     local dll_root="$NVGPU_HOME/wine-dlls"
+    local hags_lib="$NVGPU_LIB/libwine_hags_shim.dylib"
+    local user_hags_lib="$HOME/Library/Application Support/NVGPU/lib/libwine_hags_shim.dylib"
+    if [[ -f "$user_hags_lib" && ( ! -f "$hags_lib" || "$user_hags_lib" -nt "$hags_lib" ) ]]; then
+        hags_lib="$user_hags_lib"
+    fi
     export NVGPU_SESSION_MODE="wine"
     export NVK_BACKEND="nvidia-linux-d3d12"
     export NVGPU_DLL_ROOT="$dll_root"
-    export NVGPU_HAGS_LIB="$NVGPU_LIB/libwine_hags_shim.dylib"
+    export NVGPU_HAGS_LIB="${NVGPU_HAGS_LIB:-$hags_lib}"
     export WINESERVER_BIN="$wineserver_bin"
     export WINESERVER="${WINESERVER:-$wineserver_bin}"
     export SikarugirAppWine11=1
@@ -1064,17 +1069,16 @@ PY
     fi
     export DYLD_FALLBACK_LIBRARY_PATH="${fw:+$fw:}$wine_dir/lib:$NVGPU_LIB:/usr/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
 
-    local steam_flags=()
-    if [[ "${STEAM_ENABLE_GPU:-0}" != "1" ]]; then
-        steam_flags+=(-cef-disable-gpu)
-    fi
-
     if [[ "$mode" == "--steam" ]]; then
         shift
+        local steam_gui_flags=()
+        if [[ "${STEAM_DISABLE_GPU:-0}" == "1" || "${STEAM_ENABLE_GPU:-1}" == "0" ]]; then
+            steam_gui_flags+=(-cef-disable-gpu)
+        fi
         if [[ $# -eq 0 ]] && pgrep -fi "steam\\.exe" >/dev/null 2>&1; then
             set -- "steam://open/main"
         fi
-        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$steam_exe" "${steam_flags[@]}" "$@"
+        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$steam_exe" ${steam_gui_flags[@]+"${steam_gui_flags[@]}"} "$@"
     elif [[ "$mode" == "--steam-app" ]]; then
         shift
         if [[ $# -lt 1 ]]; then
@@ -1083,7 +1087,11 @@ PY
         fi
         local appid="$1"
         shift
-        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$steam_exe" -silent "${steam_flags[@]}" -applaunch "$appid" "$@"
+        local steam_silent_flags=()
+        if [[ "${STEAM_ENABLE_GPU:-0}" != "1" ]]; then
+            steam_silent_flags+=(-cef-disable-gpu)
+        fi
+        exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$steam_exe" -silent ${steam_silent_flags[@]+"${steam_silent_flags[@]}"} -applaunch "$appid" "$@"
     else
         shift
         exec python3 "$NVGPU_SHARE/nvgpu_session.py" "$wine_bin" "$@"
